@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   Download,
@@ -12,9 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import {
-  GROUP_COLORS,
-  hashPaletteColor,
-  type GroupColorKey,
+  pickMostContrastingColor,
   type UnifiedSkillRow,
 } from '../api/grouping';
 import type { TargetInfo } from '../api/types';
@@ -29,7 +27,7 @@ export interface ActionMenuAnchor {
 export const SkillActionMenu: React.FC<{
   anchor: ActionMenuAnchor | null;
   targets: TargetInfo[];
-  existingGroups: Array<{ name: string; color: GroupColorKey }>;
+  existingGroups: Array<{ name: string; colorHex: string }>;
   busyKey: string | null;
   onClose: () => void;
   onReadSkill: (row: UnifiedSkillRow, editMode?: boolean) => void;
@@ -39,7 +37,7 @@ export const SkillActionMenu: React.FC<{
   onToggleTarget: (row: UnifiedSkillRow, targetId: string) => void;
   onOpenDrift: (row: UnifiedSkillRow, targetId: string) => void;
   onDeleteVaultSkill: (slug: string) => void;
-  onAssignGroup: (itemKey: string, groupName: string, colorKey: GroupColorKey) => void;
+  onAssignGroup: (itemKey: string, groupName: string, colorHex: string) => void;
   onClearGroup: (itemKey: string) => void;
 }> = ({
   anchor,
@@ -60,18 +58,25 @@ export const SkillActionMenu: React.FC<{
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const focusGroupRef = useRef<HTMLDivElement | null>(null);
   const anchorElRef = useRef<HTMLSpanElement | null>(null);
+
+  const recommendedColor = useMemo(() => {
+    const otherGroupColors = existingGroups
+      .filter((g) => g.name !== anchor?.row.customGroup)
+      .map((g) => g.colorHex);
+    return pickMostContrastingColor(otherGroupColors);
+  }, [existingGroups, anchor?.row.customGroup]);
+
   const [groupInput, setGroupInput] = useState('');
-  const [groupColor, setGroupColor] = useState<GroupColorKey>('violet');
+  const [groupColor, setGroupColor] = useState<string>(recommendedColor);
   const [showGroupInput, setShowGroupInput] = useState(false);
 
   useEffect(() => {
     if (!anchor) return;
     setGroupInput(anchor.row.customGroup ?? '');
-    setGroupColor(anchor.row.customColor ?? hashPaletteColor(anchor.row.slug));
+    setGroupColor(anchor.row.customColorHex ?? recommendedColor);
     setShowGroupInput(false);
-  }, [anchor]);
+  }, [anchor, recommendedColor]);
 
-  // Open top-layer popover anchored at click coordinates + wire light-dismiss and focusgroup fallback
   useEffect(() => {
     const pop = popoverRef.current;
     if (!pop) return;
@@ -92,7 +97,7 @@ export const SkillActionMenu: React.FC<{
           });
         }
       } catch {
-        // Fallback if already open or top-layer state transitioned
+        // Ignore if browser already opened top layer
       }
     }
 
@@ -120,7 +125,7 @@ export const SkillActionMenu: React.FC<{
     };
   }, [anchor, onClose]);
 
-  // Arrow-key + Home/End fallback when browser lacks native focusgroup (per Modern Web Guidance menu)
+  // Arrow-key + Home/End fallback when browser lacks native focusgroup (Modern Web Guidance menu)
   useEffect(() => {
     const fg = focusGroupRef.current;
     if (!fg || !anchor) return;
@@ -151,7 +156,6 @@ export const SkillActionMenu: React.FC<{
     return () => fg.removeEventListener('keydown', onKey, true);
   }, [anchor, showGroupInput]);
 
-  // Position directly ABOVE where user clicked (flipping below only if near top viewport edge)
   useLayoutEffect(() => {
     const pop = popoverRef.current;
     if (!pop || !anchor) return;
@@ -213,6 +217,14 @@ export const SkillActionMenu: React.FC<{
         )?.projection
       : undefined;
 
+  const closeMenu = () => {
+    const pop = popoverRef.current;
+    if (pop && pop.matches(':popover-open')) {
+      pop.hidePopover();
+    }
+    onClose();
+  };
+
   const submitCustomGroup = (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = groupInput.trim();
@@ -221,13 +233,8 @@ export const SkillActionMenu: React.FC<{
     closeMenu();
   };
 
-  const closeMenu = () => {
-    const pop = popoverRef.current;
-    if (pop && pop.matches(':popover-open')) {
-      pop.hidePopover();
-    }
-    onClose();
-  };
+  const isRecommendedSelected =
+    groupColor.toLowerCase() === recommendedColor.toLowerCase();
 
   return (
     <>
@@ -248,7 +255,8 @@ export const SkillActionMenu: React.FC<{
               </span>
             </div>
             <div className="text-[11px] text-[var(--text-muted)] truncate mt-0.5">
-              {row.useCase} · {row.creator}
+              {row.creator}
+              {row.customGroup ? ` · ${row.customGroup}` : ''}
             </div>
           </div>
           <button
@@ -267,7 +275,6 @@ export const SkillActionMenu: React.FC<{
           aria-label={`Actions for ${row.slug}`}
           className="flex flex-col py-1 text-[13px]"
         >
-          {/* Read / Inspect */}
           <button
             type="button"
             onClick={() => {
@@ -352,7 +359,6 @@ export const SkillActionMenu: React.FC<{
             </button>
           )}
 
-          {/* Target switches for Vault skills */}
           {row.kind === 'vault' && visibleTargets.length > 0 && (
             <>
               <hr className="my-1 border-0 border-t border-[var(--border-hairline)]" />
@@ -380,12 +386,12 @@ export const SkillActionMenu: React.FC<{
             </>
           )}
 
-          {/* Color-coded grouping */}
+          {/* Custom Color-Coded Group Assignment (2 Dots Only: Recommended Contrast + RGB Wheel) */}
           <hr className="my-1 border-0 border-t border-[var(--border-hairline)]" />
           <div className="px-2.5 py-1 flex items-center justify-between text-[10px] font-mono uppercase tracking-wide text-[var(--text-muted)]">
             <span className="inline-flex items-center gap-1">
               <Layers size={11} strokeWidth={1.5} aria-hidden="true" />
-              <span>Assign custom group</span>
+              <span>My group</span>
             </span>
             {row.customGroup && (
               <button
@@ -396,7 +402,7 @@ export const SkillActionMenu: React.FC<{
                 }}
                 className="text-[10px] underline hover:text-[var(--text-primary)] normal-case"
               >
-                Clear
+                Remove from group
               </button>
             )}
           </div>
@@ -410,14 +416,14 @@ export const SkillActionMenu: React.FC<{
                     key={g.name}
                     type="button"
                     onClick={() => {
-                      onAssignGroup(row.itemKey, g.name, g.color);
+                      onAssignGroup(row.itemKey, g.name, g.colorHex);
                       closeMenu();
                     }}
-                    className={`grp-pill grp-${g.color} inline-flex items-center gap-1 px-2 py-0.5 rounded-[4px] text-[11px] font-medium border ${
+                    style={{ '--group-color': g.colorHex } as React.CSSProperties}
+                    className={`grp-dynamic-badge inline-flex items-center gap-1 px-2 py-0.5 rounded-[4px] text-[11px] font-medium border ${
                       active ? 'ring-1 ring-[var(--text-primary)]' : ''
                     }`}
                   >
-                    <span className="w-1.5 h-1.5 rounded-full bg-current" aria-hidden="true" />
                     <span>{g.name}</span>
                   </button>
                 );
@@ -432,17 +438,17 @@ export const SkillActionMenu: React.FC<{
               className="skill-menu-item"
             >
               <FolderPlus size={14} strokeWidth={1.5} className="text-[var(--text-muted)]" aria-hidden="true" />
-              <span>{row.customGroup ? 'Rename / recolor group…' : 'New group tag…'}</span>
+              <span>{row.customGroup ? 'Edit group or color…' : 'New group…'}</span>
             </button>
           ) : (
-            <form onSubmit={submitCustomGroup} className="px-2 py-1.5 flex flex-col gap-1.5">
-              <div className="flex items-center gap-1">
+            <form onSubmit={submitCustomGroup} className="px-2 py-1.5 flex flex-col gap-2">
+              <div className="flex items-center gap-1.5">
                 <input
                   type="text"
                   autoFocus
                   value={groupInput}
                   onChange={(e) => setGroupInput(e.target.value)}
-                  placeholder="e.g. Favorites, Frontend…"
+                  placeholder="Group name…"
                   className="flex-1 min-w-0 h-7 px-2 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[12px] text-[var(--text-primary)]"
                 />
                 <button
@@ -453,19 +459,50 @@ export const SkillActionMenu: React.FC<{
                   Save
                 </button>
               </div>
-              <div className="flex items-center gap-1.5" role="group" aria-label="Group color">
-                {GROUP_COLORS.map((c) => (
+
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  {/* Dot 1: Highest-contrast recommended color vs existing groups */}
                   <button
-                    key={c}
                     type="button"
-                    onClick={() => setGroupColor(c)}
-                    aria-label={`Color ${c}`}
-                    aria-pressed={groupColor === c}
-                    className={`grp-swatch grp-${c} w-4 h-4 rounded-full border ${
-                      groupColor === c ? 'ring-2 ring-offset-1 ring-[var(--text-primary)]' : 'opacity-75'
+                    onClick={() => setGroupColor(recommendedColor)}
+                    title={`Recommended highest-contrast color (${recommendedColor})`}
+                    aria-label={`Recommended contrasting color ${recommendedColor}`}
+                    aria-pressed={isRecommendedSelected}
+                    style={{ backgroundColor: recommendedColor }}
+                    className={`w-5 h-5 rounded-full border border-[var(--border-strong)] ${
+                      isRecommendedSelected
+                        ? 'ring-2 ring-offset-2 ring-offset-[var(--bg-surface)] ring-[var(--text-primary)]'
+                        : 'opacity-85 hover:opacity-100'
                     }`}
                   />
-                ))}
+
+                  {/* Dot 2: Full RGB color picker wheel */}
+                  <label
+                    title={`Open full RGB color picker (selected: ${groupColor})`}
+                    className={`rgb-wheel-dot ${
+                      !isRecommendedSelected
+                        ? 'ring-2 ring-offset-2 ring-offset-[var(--bg-surface)] ring-[var(--text-primary)]'
+                        : 'opacity-90 hover:opacity-100'
+                    }`}
+                  >
+                    <input
+                      type="color"
+                      aria-label="Choose custom RGB color"
+                      value={groupColor}
+                      onChange={(e) => setGroupColor(e.target.value)}
+                    />
+                  </label>
+                </div>
+
+                <span className="inline-flex items-center gap-1.5 font-mono text-[11px] text-[var(--text-muted)]">
+                  <span
+                    className="w-2.5 h-2.5 rounded-full border border-[var(--border-hairline)]"
+                    style={{ backgroundColor: groupColor }}
+                    aria-hidden="true"
+                  />
+                  <span>{groupColor}</span>
+                </span>
               </div>
             </form>
           )}

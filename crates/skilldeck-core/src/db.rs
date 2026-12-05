@@ -1026,6 +1026,14 @@ impl VaultDb {
             .map(|c| c.trim().to_string())
             .filter(|c| !c.is_empty());
 
+        if let Some(ref color) = clean_color
+            && color.len() > 32
+        {
+            return Err(crate::SkillError::InvalidArgs(
+                "color_key must be at most 32 characters".into(),
+            ));
+        }
+
         self.conn.execute(
             "INSERT INTO skill_groups (item_key, group_name, color_key, updated_at)
              VALUES (?1, ?2, ?3, ?4)
@@ -1035,6 +1043,12 @@ impl VaultDb {
                updated_at = excluded.updated_at",
             params![trimmed_key, trimmed_group, clean_color, now],
         )?;
+        if let Some(ref color) = clean_color {
+            self.conn.execute(
+                "UPDATE skill_groups SET color_key = ?1, updated_at = ?2 WHERE group_name = ?3",
+                params![color, now, trimmed_group],
+            )?;
+        }
         Ok(SkillGroupRecord {
             item_key: trimmed_key.to_string(),
             group_name: trimmed_group.to_string(),
@@ -1046,7 +1060,7 @@ impl VaultDb {
     pub fn delete_skill_group(&self, item_key: &str) -> Result<bool> {
         let count = self.conn.execute(
             "DELETE FROM skill_groups WHERE item_key = ?1",
-            params![item_key],
+            params![item_key.trim()],
         )?;
         Ok(count > 0)
     }
@@ -1230,5 +1244,19 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+
+    #[test]
+    fn skill_groups_sync_hex_colors_across_members() {
+        let db = VaultDb::open_in_memory().unwrap();
+        db.set_skill_group("local:unslop", "Design", Some("#8b5cf6")).unwrap();
+        db.set_skill_group("local:watch", "Design", Some("#10b981")).unwrap();
+
+        let groups = db.list_skill_groups().unwrap();
+        assert_eq!(groups.len(), 2);
+        assert!(groups.iter().all(|g| g.color_key.as_deref() == Some("#10b981")));
+
+        assert!(db.delete_skill_group(" local:unslop ").unwrap());
+        assert_eq!(db.list_skill_groups().unwrap().len(), 1);
     }
 }

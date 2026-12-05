@@ -13,10 +13,9 @@ import {
 import { api } from '../api/client';
 import {
   groupUnifiedRows,
-  hashPaletteColor,
   normalizeWorkbenchRows,
+  resolveHexColor,
   type GroupByMode,
-  type GroupColorKey,
   type UnifiedSkillRow,
 } from '../api/grouping';
 import type {
@@ -46,7 +45,7 @@ export const MatrixView: React.FC<{
 
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<OriginFilter>('all');
-  const [groupBy, setGroupBy] = useState<GroupByMode>('use_case');
+  const [groupBy, setGroupBy] = useState<GroupByMode>('custom');
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [showAllTargets, setShowAllTargets] = useState(false);
 
@@ -119,14 +118,11 @@ export const MatrixView: React.FC<{
   }, [allRows]);
 
   const existingGroups = useMemo(() => {
-    const map = new Map<string, GroupColorKey>();
+    const map = new Map<string, string>();
     for (const g of workbench?.groups ?? []) {
-      map.set(
-        g.group_name,
-        (g.color_key as GroupColorKey | undefined) ?? hashPaletteColor(g.group_name),
-      );
+      map.set(g.group_name, resolveHexColor(g.color_key, g.group_name));
     }
-    return Array.from(map.entries()).map(([name, color]) => ({ name, color }));
+    return Array.from(map.entries()).map(([name, colorHex]) => ({ name, colorHex }));
   }, [workbench?.groups]);
 
   const visibleTargets: TargetInfo[] = useMemo(() => {
@@ -143,7 +139,6 @@ export const MatrixView: React.FC<{
           row.slug.toLowerCase().includes(q) ||
           row.description.toLowerCase().includes(q) ||
           row.creator.toLowerCase().includes(q) ||
-          row.useCase.toLowerCase().includes(q) ||
           (row.customGroup?.toLowerCase().includes(q) ?? false);
         if (!match) return false;
       }
@@ -358,10 +353,10 @@ export const MatrixView: React.FC<{
   const handleAssignGroup = async (
     itemKey: string,
     groupName: string,
-    colorKey: GroupColorKey,
+    colorHex: string,
   ) => {
     try {
-      await api.setSkillGroup(itemKey, groupName, colorKey);
+      await api.setSkillGroup(itemKey, groupName, colorHex);
       await onRefresh();
       onNotify(`Grouped under '${groupName}'`);
     } catch (err) {
@@ -419,7 +414,6 @@ export const MatrixView: React.FC<{
   ];
 
   const groupModes: Array<{ id: GroupByMode; label: string }> = [
-    { id: 'use_case', label: 'Use case' },
     { id: 'custom', label: 'My groups' },
     { id: 'creator', label: 'Creator' },
     { id: 'origin', label: 'Origin' },
@@ -429,9 +423,7 @@ export const MatrixView: React.FC<{
   ];
 
   const showCreatorCol = groupBy !== 'creator';
-  const showUseCaseCol = groupBy !== 'use_case';
-  const staticColCount =
-    3 + (showCreatorCol ? 1 : 0) + (showUseCaseCol ? 1 : 0) + (matrix?.scope === 'project' ? 1 : 0);
+  const staticColCount = 3 + (showCreatorCol ? 1 : 0) + (matrix?.scope === 'project' ? 1 : 0);
 
   return (
     <section
@@ -619,19 +611,11 @@ export const MatrixView: React.FC<{
                   ]}
                 />
               </th>
-              {showUseCaseCol && (
-                <th scope="col" className="py-2.5 px-3 text-[12px] font-medium text-[var(--text-secondary)] w-[140px]">
-                  <ColumnHeaderHelp
-                    label="Use case"
-                    description="Automatic domain classification based on skill trigger description and tooling (UI & Design, Workflow & Planning, Data & Engineering, Docs & Media, Agent & Security)."
-                  />
-                </th>
-              )}
               {showCreatorCol && (
-                <th scope="col" className="py-2.5 px-3 text-[12px] font-medium text-[var(--text-secondary)] w-[150px]">
+                <th scope="col" className="py-2.5 px-3 text-[12px] font-medium text-[var(--text-secondary)] w-[160px]">
                   <ColumnHeaderHelp
                     label="Creator"
-                    description="Author, organization, marketplace publisher, or local source owning this skill."
+                    description="Author, organization, marketplace publisher, or local owner from SKILL.md metadata / plugin manifest."
                   />
                 </th>
               )}
@@ -683,7 +667,16 @@ export const MatrixView: React.FC<{
                 return (
                   <React.Fragment key={bucket.key}>
                     {groupBy !== 'none' && (
-                      <tr className={`grp-band grp-${bucket.color} border-b border-[var(--border-hairline)]`}>
+                      <tr
+                        style={
+                          bucket.colorHex
+                            ? ({ '--group-color': bucket.colorHex } as React.CSSProperties)
+                            : undefined
+                        }
+                        className={`${
+                          bucket.colorHex ? 'grp-colored-band' : 'bg-[var(--bg-subtle)]'
+                        } border-b border-[var(--border-hairline)]`}
+                      >
                         <td
                           colSpan={staticColCount + visibleTargets.length}
                           className="py-1.5 px-3"
@@ -705,19 +698,25 @@ export const MatrixView: React.FC<{
                               ) : (
                                 <ChevronDown size={14} strokeWidth={2} aria-hidden="true" />
                               )}
-                              <span
-                                className={`grp-pill grp-${bucket.color} inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[4px] border text-[12px] font-medium`}
-                              >
-                                <span className="w-1.5 h-1.5 rounded-full bg-current" aria-hidden="true" />
-                                <span>{bucket.label}</span>
-                              </span>
+                              {bucket.colorHex ? (
+                                <span
+                                  style={{ '--group-color': bucket.colorHex } as React.CSSProperties}
+                                  className="grp-dynamic-badge inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[4px] border text-[12px] font-medium"
+                                >
+                                  <span>{bucket.label}</span>
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[12px] font-medium text-[var(--text-secondary)]">
+                                  <span>{bucket.label}</span>
+                                </span>
+                              )}
                               <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
                                 {bucket.rows.length} skill{bucket.rows.length === 1 ? '' : 's'}
                               </span>
                             </span>
 
                             <span className="font-mono text-[11px] text-[var(--text-muted)] hidden sm:inline">
-                              Click any skill row for actions & reading
+                              Click any skill row for actions, reading & grouping
                             </span>
                           </button>
                         </td>
@@ -728,6 +727,7 @@ export const MatrixView: React.FC<{
                       bucket.rows.map((row) => {
                         const isSelected = row.itemKey === selectedItemKey;
                         const isMenuOpen = menuAnchor?.row.itemKey === row.itemKey;
+                        const rowColorHex = bucket.colorHex ?? row.customColorHex ?? null;
                         const projs = Object.values(row.targetCells)
                           .map((c) => c.projection)
                           .filter((p): p is ProjectionRecord => Boolean(p));
@@ -737,7 +737,13 @@ export const MatrixView: React.FC<{
                           <tr
                             key={row.itemKey}
                             data-skill-key={row.itemKey}
+                            data-selected={isSelected || isMenuOpen ? 'true' : 'false'}
                             tabIndex={0}
+                            style={
+                              rowColorHex
+                                ? ({ '--group-color': rowColorHex } as React.CSSProperties)
+                                : undefined
+                            }
                             onClick={(e) => {
                               setSelectedItemKey(row.itemKey);
                               setMenuAnchor({
@@ -748,9 +754,11 @@ export const MatrixView: React.FC<{
                               });
                             }}
                             className={`border-b border-[var(--border-hairline)] last:border-b-0 cursor-pointer transition-colors duration-100 ${
-                              isSelected || isMenuOpen
-                                ? 'bg-[var(--bg-raised)]'
-                                : 'hover:bg-[var(--bg-subtle)]'
+                              rowColorHex
+                                ? 'grp-colored-row'
+                                : isSelected || isMenuOpen
+                                  ? 'bg-[var(--bg-raised)]'
+                                  : 'hover:bg-[var(--bg-subtle)]'
                             }`}
                           >
                             {/* Skill & Concise 1-Line Summary */}
@@ -772,11 +780,13 @@ export const MatrixView: React.FC<{
                                 >
                                   {row.originLabel}
                                 </span>
-                                {row.customGroup && (
+                                {row.customGroup && groupBy !== 'custom' && (
                                   <span
-                                    className={`grp-pill grp-${
-                                      row.customColor ?? hashPaletteColor(row.customGroup)
-                                    } font-mono text-[10px] px-1.5 py-0.5 rounded-[4px] border shrink-0`}
+                                    style={{
+                                      '--group-color':
+                                        row.customColorHex ?? resolveHexColor(null, row.customGroup),
+                                    } as React.CSSProperties}
+                                    className="grp-dynamic-badge font-mono text-[10px] px-1.5 py-0.5 rounded-[4px] border shrink-0"
                                   >
                                     {row.customGroup}
                                   </span>
@@ -850,12 +860,6 @@ export const MatrixView: React.FC<{
                                 )}
                               </div>
                             </td>
-
-                            {showUseCaseCol && (
-                              <td className="px-3 py-2 text-[12px] text-[var(--text-secondary)]">
-                                {row.useCase}
-                              </td>
-                            )}
 
                             {showCreatorCol && (
                               <td className="px-3 py-2 text-[12px] text-[var(--text-secondary)] truncate max-w-[160px]">

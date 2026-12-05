@@ -11,7 +11,6 @@ import type {
 } from './types';
 
 export type GroupByMode =
-  | 'use_case'
   | 'custom'
   | 'creator'
   | 'origin'
@@ -21,26 +20,116 @@ export type GroupByMode =
 
 export type SkillOriginKind = 'vault' | 'local' | 'local_conflict' | 'plugin' | 'builtin';
 
-export type GroupColorKey =
-  | 'violet'
-  | 'blue'
-  | 'teal'
-  | 'amber'
-  | 'emerald'
-  | 'rose'
-  | 'orange'
-  | 'slate';
+const LEGACY_TOKEN_TO_HEX: Record<string, string> = {
+  violet: '#8b5cf6',
+  blue: '#3b82f6',
+  teal: '#14b8a6',
+  amber: '#f59e0b',
+  emerald: '#10b981',
+  rose: '#f43f5e',
+  orange: '#f97316',
+  slate: '#64748b',
+};
 
-export const GROUP_COLORS: GroupColorKey[] = [
-  'violet',
-  'blue',
-  'teal',
-  'amber',
-  'emerald',
-  'rose',
-  'orange',
-  'slate',
+const CONTRAST_CANDIDATES: string[] = [
+  '#3b82f6', // Blue
+  '#f59e0b', // Amber
+  '#10b981', // Emerald
+  '#ec4899', // Pink
+  '#8b5cf6', // Violet
+  '#06b6d4', // Cyan
+  '#ef4444', // Red
+  '#84cc16', // Lime
+  '#f97316', // Orange
+  '#6366f1', // Indigo
+  '#14b8a6', // Teal
+  '#d946ef', // Fuchsia
+  '#eab308', // Yellow
+  '#0ea5e9', // Sky
+  '#22c55e', // Green
+  '#e11d48', // Rose
 ];
+
+const ORIGIN_HEX: Record<string, string> = {
+  'In Vault': '#10b981',
+  Local: '#f59e0b',
+  Conflict: '#ef4444',
+  Plugin: '#3b82f6',
+  'Built-in': '#8b5cf6',
+};
+
+const RISK_HEX: Record<string, string> = {
+  clean: '#10b981',
+  low: '#06b6d4',
+  medium: '#f59e0b',
+  high: '#f97316',
+  critical: '#ef4444',
+};
+
+export function resolveHexColor(colorKey: string | null | undefined, fallbackLabel = ''): string {
+  if (colorKey) {
+    const trimmed = colorKey.trim().toLowerCase();
+    if (/^#[0-9a-f]{6}$/.test(trimmed)) return trimmed;
+    if (LEGACY_TOKEN_TO_HEX[trimmed]) return LEGACY_TOKEN_TO_HEX[trimmed];
+  }
+  return hashPaletteHex(fallbackLabel);
+}
+
+export function hashPaletteHex(label: string): string {
+  let h = 0;
+  for (let i = 0; i < label.length; i += 1) {
+    h = (h * 31 + label.charCodeAt(i)) >>> 0;
+  }
+  return CONTRAST_CANDIDATES[h % CONTRAST_CANDIDATES.length];
+}
+
+function parseHexRgb(hex: string): [number, number, number] {
+  const clean = hex.replace(/^#/, '');
+  const r = parseInt(clean.slice(0, 2), 16) || 0;
+  const g = parseInt(clean.slice(2, 4), 16) || 0;
+  const b = parseInt(clean.slice(4, 6), 16) || 0;
+  return [r, g, b];
+}
+
+function perceptualDistance(hexA: string, hexB: string): number {
+  const [r1, g1, b1] = parseHexRgb(hexA);
+  const [r2, g2, b2] = parseHexRgb(hexB);
+  const rMean = (r1 + r2) / 2;
+  const dr = r1 - r2;
+  const dg = g1 - g2;
+  const db = b1 - b2;
+  // Redmean perceptual color distance formula
+  return Math.sqrt(
+    (2 + rMean / 256) * dr * dr + 4 * dg * dg + (2 + (255 - rMean) / 256) * db * db,
+  );
+}
+
+/**
+ * Picks the single color from the palette that maximizes the minimum perceptual distance
+ * against every color already assigned to existing groups.
+ */
+export function pickMostContrastingColor(usedHexColors: string[]): string {
+  const normalized = usedHexColors
+    .map((c) => resolveHexColor(c, ''))
+    .filter((c) => /^#[0-9a-f]{6}$/.test(c));
+  if (normalized.length === 0) return CONTRAST_CANDIDATES[0];
+
+  let bestColor = CONTRAST_CANDIDATES[0];
+  let bestMinDist = -1;
+
+  for (const cand of CONTRAST_CANDIDATES) {
+    let minDist = Infinity;
+    for (const used of normalized) {
+      const d = perceptualDistance(cand, used);
+      if (d < minDist) minDist = d;
+    }
+    if (minDist > bestMinDist) {
+      bestMinDist = minDist;
+      bestColor = cand;
+    }
+  }
+  return bestColor;
+}
 
 export interface UnifiedTargetCell {
   interactive: boolean;
@@ -58,10 +147,9 @@ export interface UnifiedSkillRow {
   displayName: string;
   description: string;
   creator: string;
-  useCase: string;
   runtimeLabel: string;
   customGroup: string | null;
-  customColor: GroupColorKey | null;
+  customColorHex: string | null;
   descriptionChars: number;
   bodyTokensEst: number;
   riskGrade: RiskGrade;
@@ -75,101 +163,6 @@ export interface UnifiedSkillRow {
   localReady?: AdoptReadyGroup;
   localConflict?: AdoptConflictGroup;
   pluginEntry?: PluginSkillEntry;
-}
-
-const USE_CASE_COLORS: Record<string, GroupColorKey> = {
-  'UI & Design': 'violet',
-  'Workflow & Planning': 'blue',
-  'Data & Engineering': 'teal',
-  'Docs & Media': 'amber',
-  'Agent & Security': 'emerald',
-};
-
-const ORIGIN_COLORS: Record<string, GroupColorKey> = {
-  'In Vault': 'emerald',
-  Local: 'amber',
-  Conflict: 'rose',
-  Plugin: 'blue',
-  'Built-in': 'slate',
-};
-
-const RISK_COLORS: Record<string, GroupColorKey> = {
-  clean: 'emerald',
-  low: 'teal',
-  medium: 'amber',
-  high: 'orange',
-  critical: 'rose',
-};
-
-export function classifyUseCase(slug: string, description: string, pluginName?: string): string {
-  const hay = `${slug} ${pluginName ?? ''} ${description}`.toLowerCase();
-
-  if (
-    /\b(ui|ux|css|tailwind|streamlit|design|unslop|frontend|component|deckanim|animation|figma|chrome[- ]extension|web|browser|popover|contrast)\b/.test(
-      hay,
-    )
-  ) {
-    return 'UI & Design';
-  }
-  if (
-    /\b(kanban|swarm|coom|plan|planning|workflow|orchestrat|relay|automation|migrate|grill|ticket|schedule)\b/.test(
-      hay,
-    )
-  ) {
-    return 'Workflow & Planning';
-  }
-  if (
-    /\b(snowflake|sql|mcda|qa|mcp|rust|python|git|debug|test|sdk|api|database|informatica|snowball|memb|audit)\b/.test(
-      hay,
-    )
-  ) {
-    return 'Data & Engineering';
-  }
-  if (
-    /\b(watch|video|whisper|ffmpeg|writing|write|guide|docs|documentation|semantic-docs|pdf|markdown|diagram)\b/.test(
-      hay,
-    )
-  ) {
-    return 'Docs & Media';
-  }
-  if (
-    /\b(agy-|antigravity|plugin|skill|cowork|council|permission|security|hook|settings|conversation|generative_ui)\b/.test(
-      hay,
-    )
-  ) {
-    return 'Agent & Security';
-  }
-  return 'General Utilities';
-}
-
-export function hashPaletteColor(label: string): GroupColorKey {
-  let h = 0;
-  for (let i = 0; i < label.length; i += 1) {
-    h = (h * 31 + label.charCodeAt(i)) >>> 0;
-  }
-  return GROUP_COLORS[h % (GROUP_COLORS.length - 1)] ?? 'slate';
-}
-
-export function colorForGroup(
-  mode: GroupByMode,
-  groupName: string,
-  items: UnifiedSkillRow[],
-): GroupColorKey {
-  if (mode === 'use_case') {
-    return USE_CASE_COLORS[groupName] ?? 'slate';
-  }
-  if (mode === 'origin') {
-    return ORIGIN_COLORS[groupName] ?? 'slate';
-  }
-  if (mode === 'risk') {
-    return RISK_COLORS[groupName] ?? 'slate';
-  }
-  if (mode === 'custom') {
-    if (groupName === 'Ungrouped') return 'slate';
-    const override = items.find((i) => i.customColor)?.customColor;
-    return override ?? hashPaletteColor(groupName);
-  }
-  return hashPaletteColor(groupName);
 }
 
 const RUNTIME_DISPLAY: Record<string, string> = {
@@ -187,8 +180,12 @@ function runtimeToTargetId(runtime: string): string {
 export function normalizeWorkbenchRows(snapshot: WorkbenchSnapshot | null): UnifiedSkillRow[] {
   if (!snapshot) return [];
   const groupMap = new Map<string, SkillGroupRecord>();
+  const groupHexMap = new Map<string, string>();
   for (const g of snapshot.groups ?? []) {
     groupMap.set(g.item_key, g);
+    if (g.color_key && !groupHexMap.has(g.group_name)) {
+      groupHexMap.set(g.group_name, resolveHexColor(g.color_key, g.group_name));
+    }
   }
 
   const homeBase = snapshot.health?.home?.replace(/[\\/]+$/, '') ?? '';
@@ -210,10 +207,11 @@ export function normalizeWorkbenchRows(snapshot: WorkbenchSnapshot | null): Unif
       displayName: r.skill.display_name,
       description: r.skill.description,
       creator: r.creator || 'You (Vault)',
-      useCase: classifyUseCase(r.skill.slug, r.skill.description),
       runtimeLabel: 'Managed Vault',
       customGroup: grp?.group_name ?? null,
-      customColor: (grp?.color_key as GroupColorKey | undefined) ?? null,
+      customColorHex: grp
+        ? groupHexMap.get(grp.group_name) ?? resolveHexColor(grp.color_key, grp.group_name)
+        : null,
       descriptionChars: r.skill.description_chars,
       bodyTokensEst: r.skill.body_tokens_est,
       riskGrade: r.skill.risk_grade,
@@ -250,10 +248,11 @@ export function normalizeWorkbenchRows(snapshot: WorkbenchSnapshot | null): Unif
       displayName: primary.display_name,
       description: primary.description,
       creator: primary.creator || 'You (Local)',
-      useCase: classifyUseCase(g.slug, primary.description),
       runtimeLabel: g.instances.map((i) => i.target_label).join(', '),
       customGroup: grp?.group_name ?? null,
-      customColor: (grp?.color_key as GroupColorKey | undefined) ?? null,
+      customColorHex: grp
+        ? groupHexMap.get(grp.group_name) ?? resolveHexColor(grp.color_key, grp.group_name)
+        : null,
       descriptionChars: primary.description_chars || primary.description.length,
       bodyTokensEst: primary.body_tokens_est,
       riskGrade: primary.risk_grade || 'clean',
@@ -290,10 +289,11 @@ export function normalizeWorkbenchRows(snapshot: WorkbenchSnapshot | null): Unif
       displayName: primary.display_name,
       description: primary.description,
       creator: primary.creator || 'You (Local)',
-      useCase: classifyUseCase(c.slug, primary.description),
       runtimeLabel: c.instances.map((i) => i.target_label).join(', '),
       customGroup: grp?.group_name ?? null,
-      customColor: (grp?.color_key as GroupColorKey | undefined) ?? null,
+      customColorHex: grp
+        ? groupHexMap.get(grp.group_name) ?? resolveHexColor(grp.color_key, grp.group_name)
+        : null,
       descriptionChars: primary.description_chars || primary.description.length,
       bodyTokensEst: primary.body_tokens_est,
       riskGrade: primary.risk_grade || 'clean',
@@ -329,10 +329,11 @@ export function normalizeWorkbenchRows(snapshot: WorkbenchSnapshot | null): Unif
       displayName: p.display_name,
       description: p.description,
       creator: p.creator || p.plugin_name,
-      useCase: classifyUseCase(p.skill_slug, p.description, p.plugin_name),
       runtimeLabel: RUNTIME_DISPLAY[p.runtime] ?? p.runtime,
       customGroup: grp?.group_name ?? null,
-      customColor: (grp?.color_key as GroupColorKey | undefined) ?? null,
+      customColorHex: grp
+        ? groupHexMap.get(grp.group_name) ?? resolveHexColor(grp.color_key, grp.group_name)
+        : null,
       descriptionChars: p.description_chars,
       bodyTokensEst: p.body_tokens_est,
       riskGrade: p.risk_grade,
@@ -352,8 +353,25 @@ export function normalizeWorkbenchRows(snapshot: WorkbenchSnapshot | null): Unif
 export interface SkillGroupBucket {
   key: string;
   label: string;
-  color: GroupColorKey;
+  colorHex: string | null;
   rows: UnifiedSkillRow[];
+}
+
+function colorForBucket(
+  mode: GroupByMode,
+  label: string,
+  list: UnifiedSkillRow[],
+  fallbackIndex: number,
+): string | null {
+  if (mode === 'none') return null;
+  if (mode === 'custom') {
+    if (label === 'Ungrouped') return null;
+    const explicit = list.find((i) => i.customColorHex)?.customColorHex;
+    return explicit ?? CONTRAST_CANDIDATES[fallbackIndex % CONTRAST_CANDIDATES.length];
+  }
+  if (mode === 'origin') return ORIGIN_HEX[label] ?? hashPaletteHex(label);
+  if (mode === 'risk') return RISK_HEX[label] ?? hashPaletteHex(label);
+  return CONTRAST_CANDIDATES[fallbackIndex % CONTRAST_CANDIDATES.length];
 }
 
 export function groupUnifiedRows(rows: UnifiedSkillRow[], mode: GroupByMode): SkillGroupBucket[] {
@@ -362,7 +380,7 @@ export function groupUnifiedRows(rows: UnifiedSkillRow[], mode: GroupByMode): Sk
       {
         key: '__all__',
         label: 'All skills',
-        color: 'slate',
+        colorHex: null,
         rows,
       },
     ];
@@ -372,9 +390,6 @@ export function groupUnifiedRows(rows: UnifiedSkillRow[], mode: GroupByMode): Sk
   for (const r of rows) {
     let key: string;
     switch (mode) {
-      case 'use_case':
-        key = r.useCase;
-        break;
       case 'custom':
         key = r.customGroup || 'Ungrouped';
         break;
@@ -423,10 +438,10 @@ export function groupUnifiedRows(rows: UnifiedSkillRow[], mode: GroupByMode): Sk
     return bList.length - aList.length || aKey.localeCompare(bKey);
   });
 
-  return entries.map(([label, list]) => ({
+  return entries.map(([label, list], idx) => ({
     key: label,
     label,
-    color: colorForGroup(mode, label, list),
+    colorHex: colorForBucket(mode, label, list, idx),
     rows: list,
   }));
 }
