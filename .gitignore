@@ -1,0 +1,21 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Node / Vite frontend
+/web/node_modules/
+/web/dist/assets/
+*.tsbuildinfo
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Local test vaults / logs
+.skilldeck/
+*.log

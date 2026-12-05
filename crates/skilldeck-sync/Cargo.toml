@@ -1,0 +1,21 @@
+[package]
+name = "skilldeck-sync"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+skilldeck-core = { path = "../skilldeck-core" }
+skilldeck-lint = { path = "../skilldeck-lint" }
+flate2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+similar.workspace = true
+tar.workspace = true
+tempfile.workspace = true
+time.workspace = true
+toml_edit.workspace = true
+uuid.workspace = true
+zip.workspace = true

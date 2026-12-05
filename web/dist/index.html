@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark light" />
+    <script>
+      try {
+        var saved = localStorage.getItem('skilldeck-color-scheme');
+        if (saved === 'light' || saved === 'dark' || saved === 'dark light') {
+          document.querySelector('meta[name="color-scheme"]').content = saved;
+        }
+      } catch (e) {}
+    </script>
+    <title>Skilldeck — Local Skill Workbench</title>
+    <script type="module" crossorigin src="/assets/index-B3SFkZnl.js"></script>
+    <link rel="modulepreload" crossorigin href="/assets/react-DERfuJeq.js">
+    <link rel="modulepreload" crossorigin href="/assets/codemirror-5g_6Ijwx.js">
+    <link rel="stylesheet" crossorigin href="/assets/index-BLN5EovP.css">
+  </head>
+  <body>
+    <div id="root"></div>
+  </body>
+</html>

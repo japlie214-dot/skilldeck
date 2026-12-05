@@ -1,0 +1,28 @@
+[package]
+name = "skilldeck-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+dev = ["axum-frontend/dev"]
+
+[dependencies]
+skilldeck-core = { path = "../skilldeck-core" }
+skilldeck-lint = { path = "../skilldeck-lint" }
+skilldeck-sync = { path = "../skilldeck-sync" }
+axum.workspace = true
+axum-frontend.workspace = true
+open.workspace = true
+rust-embed.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
