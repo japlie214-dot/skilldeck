@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { Plug, RefreshCw, Search, Upload } from 'lucide-react';
 import { api } from '../api/client';
 import type { PluginDiscoveryResult, PluginSkillEntry } from '../api/types';
+import { ColumnHeaderHelp, HoverTip } from '../components/ColumnHeaderHelp';
 import { StatusPill, riskTone } from '../components/StatusPill';
 
 type RuntimeFilter = 'all' | 'claude-desktop' | 'claude-code' | 'antigravity';
@@ -179,13 +180,54 @@ export const PluginsView: React.FC<{
           </caption>
           <thead>
             <tr className="border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[12px] font-medium text-[var(--text-secondary)]">
-              <th scope="col" className="py-2.5 px-3">Runtime & Plugin</th>
-              <th scope="col" className="py-2.5 px-3">Skill</th>
-              <th scope="col" className="py-2.5 px-3 w-[100px]">State</th>
-              <th scope="col" className="py-2.5 px-3 w-[120px]">Budget</th>
-              <th scope="col" className="py-2.5 px-3 w-[110px]">Risk</th>
-              <th scope="col" className="py-2.5 px-3 w-[140px]">Vault</th>
-              <th scope="col" className="py-2.5 px-3 w-[160px] text-right">Action</th>
+              <th scope="col" className="py-2.5 px-3">
+                <ColumnHeaderHelp
+                  label="Runtime & Plugin"
+                  description="Which local agent runtime owns this plugin (Claude Desktop, Claude Code CLI, or Antigravity) along with the plugin name and installed version."
+                />
+              </th>
+              <th scope="col" className="py-2.5 px-3">
+                <ColumnHeaderHelp
+                  label="Skill"
+                  description="Canonical slug, trigger description, and read-only folder path of the skill bundled inside the plugin."
+                />
+              </th>
+              <th scope="col" className="py-2.5 px-3 w-[100px]">
+                <ColumnHeaderHelp
+                  label="State"
+                  description="Whether the plugin is currently active in its runtime (from Claude Desktop plugins.json or Claude Code settings.json)."
+                />
+              </th>
+              <th scope="col" className="py-2.5 px-3 w-[120px]">
+                <ColumnHeaderHelp
+                  label="Budget"
+                  description="Context cost of this skill: description character count (always loaded at session start; warn > 1,024 ch) and estimated SKILL.md body tokens (loaded when invoked; warn > 5,000 tok)."
+                />
+              </th>
+              <th scope="col" className="py-2.5 px-3 w-[110px]">
+                <ColumnHeaderHelp
+                  label="Risk"
+                  description="Static security preflight grade computed from scripts/, SKILL.md prose, adversarial Unicode/ANSI bytes, and allowed-tools scope (not antivirus)."
+                  details={[
+                    'clean / low: read-only tools or docs only',
+                    'medium: scoped shell commands or raw IP/webhook URLs',
+                    'high: unrestricted Bash/Write+WebFetch, eval/shell=True, or SSH/AWS key access',
+                    'critical: remote script pipes (curl | sh / iex), env exfil, or Trojan Source bidi/tags',
+                  ]}
+                />
+              </th>
+              <th scope="col" className="py-2.5 px-3 w-[140px]">
+                <ColumnHeaderHelp
+                  label="Vault"
+                  description="Comparison against your Skilldeck vault (~/.skilldeck/store/): plugin-only, in vault (identical SHA-256), or vault differs."
+                />
+              </th>
+              <th scope="col" className="py-2.5 px-3 w-[160px] text-right">
+                <ColumnHeaderHelp
+                  label="Action"
+                  description="Stage an independent copy into Quarantine so you can inspect files, suppress acceptable findings, and project to other harnesses without modifying the plugin."
+                />
+              </th>
             </tr>
           </thead>
           <tbody>
@@ -249,7 +291,39 @@ export const PluginsView: React.FC<{
                     </td>
 
                     <td className="px-3 py-2">
-                      <StatusPill label={entry.risk_grade} tone={riskTone(entry.risk_grade)} />
+                      {entry.findings.length > 0 ? (
+                        <HoverTip
+                          triggerAsWrapper
+                          ariaLabel={`Inspect ${entry.findings.length} risk finding(s) for ${entry.skill_slug}`}
+                          title={`${entry.risk_grade} risk · ${entry.findings.length} finding(s)`}
+                          trigger={
+                            <StatusPill label={entry.risk_grade} tone={riskTone(entry.risk_grade)} />
+                          }
+                        >
+                          <div className="flex flex-col gap-2">
+                            {entry.findings.slice(0, 4).map((f, idx) => (
+                              <div key={idx} className="border-t border-[var(--border-hairline)] pt-1.5 first:border-t-0 first:pt-0">
+                                <div className="font-mono text-[11px] text-[var(--text-primary)]">
+                                  [{f.severity}] {f.rule_id}
+                                </div>
+                                <div className="font-mono text-[10px] text-[var(--text-muted)]">
+                                  {f.rel_path}:{f.line}
+                                </div>
+                                <div className="text-[11px] text-[var(--text-secondary)]">
+                                  {f.message}
+                                </div>
+                              </div>
+                            ))}
+                            {entry.findings.length > 4 && (
+                              <div className="font-mono text-[10px] text-[var(--text-muted)]">
+                                +{entry.findings.length - 4} more — click Stage copy to inspect all
+                              </div>
+                            )}
+                          </div>
+                        </HoverTip>
+                      ) : (
+                        <StatusPill label={entry.risk_grade} tone={riskTone(entry.risk_grade)} />
+                      )}
                     </td>
 
                     <td className="px-3 py-2 font-mono text-[11px] text-[var(--text-secondary)]">

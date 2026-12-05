@@ -356,6 +356,7 @@ export interface PluginSkillEntry {
   content_hash: string;
   risk_grade: RiskGrade;
   findings_count: number;
+  findings: SecurityFinding[];
   already_in_vault: boolean;
   vault_matches_hash: boolean;
 }

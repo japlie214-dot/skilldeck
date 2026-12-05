@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use skilldeck_core::{
     Result, SkillSlug, VaultDb, VaultLayout, normalize_path_key, parse_skill_md, user_home_dir,
 };
-use skilldeck_lint::{RuleEngine, Severity, scan_skill_dir};
+use skilldeck_lint::{RuleEngine, SecurityFinding, Severity, scan_skill_dir};
 
 use crate::hash::compute_skill_hash;
 
@@ -26,6 +26,7 @@ pub struct PluginSkillEntry {
     pub content_hash: String,
     pub risk_grade: Severity,
     pub findings_count: usize,
+    pub findings: Vec<SecurityFinding>,
     pub already_in_vault: bool,
     pub vault_matches_hash: bool,
 }
@@ -494,9 +495,9 @@ fn collect_skills_from_plugin_root(
             }
         };
 
-        let (risk_grade, findings_count) = match scan_skill_dir(&skill_dir, engine, &[]) {
-            Ok(rep) => (rep.risk_grade, rep.unsuppressed_count),
-            Err(_) => (Severity::Clean, 0),
+        let (risk_grade, findings_count, findings) = match scan_skill_dir(&skill_dir, engine, &[]) {
+            Ok(rep) => (rep.risk_grade, rep.unsuppressed_count, rep.findings),
+            Err(_) => (Severity::Clean, 0, Vec::new()),
         };
 
         let vault_hash = vault_hashes.get(slug.as_str());
@@ -519,6 +520,7 @@ fn collect_skills_from_plugin_root(
             content_hash,
             risk_grade,
             findings_count,
+            findings,
             already_in_vault,
             vault_matches_hash,
         });

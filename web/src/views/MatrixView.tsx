@@ -16,6 +16,7 @@ import type {
   TargetInfo,
 } from '../api/types';
 import { BudgetBar } from '../components/BudgetBar';
+import { ColumnHeaderHelp } from '../components/ColumnHeaderHelp';
 import { DiffViewer } from '../components/DiffViewer';
 import { StatusDot, StatusPill, driftTone, riskTone } from '../components/StatusPill';
 
@@ -358,17 +359,35 @@ export const MatrixView: React.FC<{
           <thead>
             <tr className="border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)]">
               <th scope="col" className="py-2.5 px-3 text-[12px] font-medium text-[var(--text-secondary)] min-w-[260px]">
-                Skill
+                <ColumnHeaderHelp
+                  label="Skill"
+                  description="Canonical folder slug in ~/.skilldeck/store/, source provenance (local, github, adopted), and trigger description."
+                />
               </th>
               <th scope="col" className="py-2.5 px-3 text-[12px] font-medium text-[var(--text-secondary)] w-[128px]">
-                Budget
+                <ColumnHeaderHelp
+                  label="Budget"
+                  description="Description character count (loaded at session startup; warn > 1,024 ch) and estimated SKILL.md body tokens (loaded on invocation; warn > 5,000 tok)."
+                />
               </th>
               <th scope="col" className="py-2.5 px-3 text-[12px] font-medium text-[var(--text-secondary)] w-[112px]">
-                Health
+                <ColumnHeaderHelp
+                  label="Health"
+                  description="Highest unsuppressed static security risk grade (clean to critical) plus duplicate-target overlap indicators."
+                  details={[
+                    'clean / low: read-only or documentation',
+                    'medium: scoped shell or raw webhook URLs',
+                    'high: unrestricted Bash/Write+WebFetch or eval/credentials',
+                    'critical: remote script pipe (curl | sh / iex) or adversarial Unicode',
+                  ]}
+                />
               </th>
               {matrix?.scope === 'project' && (
                 <th scope="col" className="py-2.5 px-3 text-[12px] font-medium text-[var(--text-secondary)] w-[108px]">
-                  Git visibility
+                  <ColumnHeaderHelp
+                    label="Git visibility"
+                    description="Controls whether a project-scoped skill is committed with the repo or hidden locally in <git-common-dir>/info/exclude without editing .gitignore."
+                  />
                 </th>
               )}
               {visibleTargets.map((t) => (
