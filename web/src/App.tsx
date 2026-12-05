@@ -121,22 +121,37 @@ export const App: React.FC = () => {
     }
   }, [initialRoute.anchor]);
 
-  const openSkillInspector = useCallback((row: UnifiedSkillRow) => {
-    if (row.kind === 'vault') {
-      setInspectTarget({ kind: 'vault', slug: row.slug });
-      window.history.pushState({}, '', `/skills/${encodeURIComponent(row.slug)}`);
-    } else if (row.primaryPath) {
-      setInspectTarget({
-        kind: 'path',
-        path: row.primaryPath,
-        slug: row.slug,
-        originLabel: row.originLabel,
-        creator: row.creator,
-      });
-    } else {
-      notify(`No readable folder path for ${row.slug}`);
-    }
-  }, [notify]);
+  const openSkillInspector = useCallback(
+    (
+      row: UnifiedSkillRow,
+      _editMode?: boolean,
+      pathOverride?: { path: string; originLabel?: string },
+    ) => {
+      if (pathOverride) {
+        setInspectTarget({
+          kind: 'path',
+          path: pathOverride.path,
+          slug: row.slug,
+          originLabel: pathOverride.originLabel ?? row.originLabel,
+          creator: row.creator,
+        });
+      } else if (row.kind === 'vault') {
+        setInspectTarget({ kind: 'vault', slug: row.slug });
+        window.history.pushState({}, '', `/skills/${encodeURIComponent(row.slug)}`);
+      } else if (row.primaryPath) {
+        setInspectTarget({
+          kind: 'path',
+          path: row.primaryPath,
+          slug: row.slug,
+          originLabel: row.originLabel,
+          creator: row.creator,
+        });
+      } else {
+        notify(`No readable folder path for ${row.slug}`);
+      }
+    },
+    [notify],
+  );
 
   const closeSkillInspector = useCallback(() => {
     setInspectTarget(null);

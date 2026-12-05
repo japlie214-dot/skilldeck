@@ -35,7 +35,11 @@ type OriginFilter = 'all' | 'vault' | 'local' | 'plugins' | 'risks' | 'drifted';
 export const MatrixView: React.FC<{
   workbench: WorkbenchSnapshot | null;
   onRefresh: () => Promise<void>;
-  onInspectSkill: (row: UnifiedSkillRow, editMode?: boolean) => void;
+  onInspectSkill: (
+    row: UnifiedSkillRow,
+    editMode?: boolean,
+    pathOverride?: { path: string; originLabel?: string },
+  ) => void;
   onGoQuarantine: () => void;
   onNotify: (msg: string) => void;
 }> = ({ workbench, onRefresh, onInspectSkill, onGoQuarantine, onNotify }) => {
@@ -100,9 +104,9 @@ export const MatrixView: React.FC<{
     let risks = 0;
     let drifted = 0;
     for (const r of allRows) {
-      if (r.kind === 'vault') vault += 1;
-      else if (r.kind === 'local' || r.kind === 'local_conflict') local += 1;
-      else plugins += 1;
+      if (r.origins.includes('vault')) vault += 1;
+      if (r.origins.some((o) => o === 'local' || o === 'local_conflict')) local += 1;
+      if (r.origins.some((o) => o === 'plugin' || o === 'builtin')) plugins += 1;
 
       if (r.riskGrade !== 'clean' && r.riskGrade !== 'low') risks += 1;
       if (
@@ -139,12 +143,17 @@ export const MatrixView: React.FC<{
           row.slug.toLowerCase().includes(q) ||
           row.description.toLowerCase().includes(q) ||
           row.creator.toLowerCase().includes(q) ||
+          row.runtimeLabel.toLowerCase().includes(q) ||
           (row.customGroup?.toLowerCase().includes(q) ?? false);
         if (!match) return false;
       }
-      if (filter === 'vault') return row.kind === 'vault';
-      if (filter === 'local') return row.kind === 'local' || row.kind === 'local_conflict';
-      if (filter === 'plugins') return row.kind === 'plugin' || row.kind === 'builtin';
+      if (filter === 'vault') return row.origins.includes('vault');
+      if (filter === 'local') {
+        return row.origins.some((o) => o === 'local' || o === 'local_conflict');
+      }
+      if (filter === 'plugins') {
+        return row.origins.some((o) => o === 'plugin' || o === 'builtin');
+      }
       if (filter === 'risks') return row.riskGrade !== 'clean' && row.riskGrade !== 'low';
       if (filter === 'drifted') {
         return (
@@ -318,12 +327,13 @@ export const MatrixView: React.FC<{
     }
   };
 
-  const handleStagePlugin = async (row: UnifiedSkillRow) => {
-    if (!row.primaryPath) return;
+  const handleStagePlugin = async (row: UnifiedSkillRow, sourcePath?: string) => {
+    const src = sourcePath ?? row.primaryPath;
+    if (!src) return;
     setBusyKey(row.itemKey);
     try {
       await api.ingestQuarantine({
-        source: row.primaryPath,
+        source: src,
         source_type: 'local',
       });
       await onRefresh();
@@ -351,12 +361,18 @@ export const MatrixView: React.FC<{
   };
 
   const handleAssignGroup = async (
-    itemKey: string,
+    row: UnifiedSkillRow,
     groupName: string,
     colorHex: string,
   ) => {
     try {
-      await api.setSkillGroup(itemKey, groupName, colorHex);
+      await api.setSkillGroup(row.itemKey, groupName, colorHex);
+      const savedKeys = new Set((workbench?.groups ?? []).map((g) => g.item_key));
+      for (const staleKey of row.sourceKeys) {
+        if (staleKey !== row.itemKey && savedKeys.has(staleKey)) {
+          await api.deleteSkillGroup(staleKey);
+        }
+      }
       await onRefresh();
       onNotify(`Grouped under '${groupName}'`);
     } catch (err) {
@@ -364,9 +380,16 @@ export const MatrixView: React.FC<{
     }
   };
 
-  const handleClearGroup = async (itemKey: string) => {
+  const handleClearGroup = async (row: UnifiedSkillRow) => {
     try {
-      await api.deleteSkillGroup(itemKey);
+      const savedKeys = new Set((workbench?.groups ?? []).map((g) => g.item_key));
+      const keysToDelete = Array.from(new Set([row.itemKey, ...row.sourceKeys])).filter((k) =>
+        savedKeys.has(k),
+      );
+      if (keysToDelete.length === 0) keysToDelete.push(row.itemKey);
+      for (const key of keysToDelete) {
+        await api.deleteSkillGroup(key);
+      }
       await onRefresh();
       onNotify('Cleared custom group');
     } catch (err) {
@@ -780,6 +803,22 @@ export const MatrixView: React.FC<{
                                 >
                                   {row.originLabel}
                                 </span>
+                                {row.copyCount > 1 && (
+                                  <span
+                                    title={
+                                      row.hasHashDivergence
+                                        ? `${row.copyCount} copies across ${row.runtimeLabel} have differing content`
+                                        : `${row.copyCount} identical copies across ${row.runtimeLabel}`
+                                    }
+                                    className={`font-mono text-[10px] px-1.5 py-0.5 rounded-[4px] border shrink-0 ${
+                                      row.hasHashDivergence
+                                        ? 'border-[var(--status-warn)] text-[var(--status-warn)]'
+                                        : 'border-[var(--border-hairline)] text-[var(--text-muted)]'
+                                    }`}
+                                  >
+                                    {row.copyCount} copies{row.hasHashDivergence ? ' · differs' : ''}
+                                  </span>
+                                )}
                                 {row.customGroup && groupBy !== 'custom' && (
                                   <span
                                     style={{
@@ -943,6 +982,11 @@ export const MatrixView: React.FC<{
                                             <span className="text-[var(--status-modified)]">diff</span>
                                           )}
                                         </button>
+                                      )}
+                                      {cell?.coLocatedLabel && (
+                                        <span className="font-mono text-[10px] px-1 py-0.5 rounded-[4px] border border-[var(--border-hairline)] text-[var(--text-muted)]">
+                                          {cell.coLocatedLabel}
+                                        </span>
                                       )}
                                     </div>
                                   </td>

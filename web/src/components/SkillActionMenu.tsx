@@ -12,10 +12,26 @@ import {
   X,
 } from 'lucide-react';
 import {
+  RUNTIME_DISPLAY,
   pickMostContrastingColor,
   type UnifiedSkillRow,
 } from '../api/grouping';
-import type { TargetInfo } from '../api/types';
+import type { PluginSkillEntry, TargetInfo } from '../api/types';
+
+function formatPluginCopyLabel(
+  entry: PluginSkillEntry,
+  allEntries: PluginSkillEntry[],
+  showHash: boolean,
+): string {
+  const rt = RUNTIME_DISPLAY[entry.runtime] ?? entry.runtime;
+  const sameRuntimeCount = allEntries.filter((e) => e.runtime === entry.runtime).length;
+  const sourcePart = entry.plugin_id.includes('@')
+    ? entry.plugin_id.split('@')[1]?.trim()
+    : entry.plugin_name;
+  const qualifier = sameRuntimeCount > 1 && sourcePart ? ` (${sourcePart})` : '';
+  const shortHash = entry.content_hash.replace(/^sha256:/, '').slice(0, 8);
+  return showHash && shortHash ? `${rt}${qualifier} · ${shortHash}` : `${rt}${qualifier}`;
+}
 
 export interface ActionMenuAnchor {
   row: UnifiedSkillRow;
@@ -30,15 +46,19 @@ export const SkillActionMenu: React.FC<{
   existingGroups: Array<{ name: string; colorHex: string }>;
   busyKey: string | null;
   onClose: () => void;
-  onReadSkill: (row: UnifiedSkillRow, editMode?: boolean) => void;
+  onReadSkill: (
+    row: UnifiedSkillRow,
+    editMode?: boolean,
+    pathOverride?: { path: string; originLabel?: string },
+  ) => void;
   onAdoptLocal: (row: UnifiedSkillRow) => void;
   onResolveLocalConflict: (row: UnifiedSkillRow) => void;
-  onStagePlugin: (row: UnifiedSkillRow) => void;
+  onStagePlugin: (row: UnifiedSkillRow, sourcePath?: string) => void;
   onToggleTarget: (row: UnifiedSkillRow, targetId: string) => void;
   onOpenDrift: (row: UnifiedSkillRow, targetId: string) => void;
   onDeleteVaultSkill: (slug: string) => void;
-  onAssignGroup: (itemKey: string, groupName: string, colorHex: string) => void;
-  onClearGroup: (itemKey: string) => void;
+  onAssignGroup: (row: UnifiedSkillRow, groupName: string, colorHex: string) => void;
+  onClearGroup: (row: UnifiedSkillRow) => void;
 }> = ({
   anchor,
   targets,
@@ -229,9 +249,14 @@ export const SkillActionMenu: React.FC<{
     e.preventDefault();
     const trimmed = groupInput.trim();
     if (!trimmed) return;
-    onAssignGroup(row.itemKey, trimmed, groupColor);
+    onAssignGroup(row, trimmed, groupColor);
     closeMenu();
   };
+
+  const pluginCopies = row.pluginEntries ?? [];
+  const multiPluginCopies = pluginCopies.length > 1;
+  const distinctPluginHashes = new Set(pluginCopies.map((p) => p.content_hash).filter(Boolean));
+  const pluginCopiesDiffer = distinctPluginHashes.size > 1 || (row.kind === 'vault' && row.hasHashDivergence);
 
   const isRecommendedSelected =
     groupColor.toLowerCase() === recommendedColor.toLowerCase();
@@ -256,6 +281,8 @@ export const SkillActionMenu: React.FC<{
             </div>
             <div className="text-[11px] text-[var(--text-muted)] truncate mt-0.5">
               {row.creator}
+              {row.runtimeLabel ? ` · ${row.runtimeLabel}` : ''}
+              {row.hasHashDivergence && row.copyCount > 1 ? ' · copies differ' : ''}
               {row.customGroup ? ` · ${row.customGroup}` : ''}
             </div>
           </div>
@@ -275,17 +302,45 @@ export const SkillActionMenu: React.FC<{
           aria-label={`Actions for ${row.slug}`}
           className="flex flex-col py-1 text-[13px]"
         >
-          <button
-            type="button"
-            onClick={() => {
-              closeMenu();
-              onReadSkill(row, false);
-            }}
-            className="skill-menu-item"
-          >
-            <Eye size={14} strokeWidth={1.5} className="text-[var(--text-muted)]" aria-hidden="true" />
-            <span>Read skill & files ({row.bodyTokensEst} tok)</span>
-          </button>
+          {(!multiPluginCopies || row.kind === 'vault') && (
+            <button
+              type="button"
+              onClick={() => {
+                closeMenu();
+                onReadSkill(row, false);
+              }}
+              className="skill-menu-item"
+            >
+              <Eye size={14} strokeWidth={1.5} className="text-[var(--text-muted)]" aria-hidden="true" />
+              <span>
+                {row.kind === 'vault' && pluginCopies.length > 0
+                  ? `Read Vault copy (${row.bodyTokensEst} tok)`
+                  : `Read skill & files (${row.bodyTokensEst} tok)`}
+              </span>
+            </button>
+          )}
+
+          {(multiPluginCopies || (row.kind === 'vault' && pluginCopies.length > 0)) &&
+            pluginCopies.map((entry) => {
+              const label = formatPluginCopyLabel(entry, pluginCopies, pluginCopiesDiffer);
+              return (
+                <button
+                  key={`read:${entry.runtime}:${entry.plugin_id}:${entry.skill_dir}`}
+                  type="button"
+                  onClick={() => {
+                    closeMenu();
+                    onReadSkill(row, false, {
+                      path: entry.skill_dir,
+                      originLabel: `Plugin (${label})`,
+                    });
+                  }}
+                  className="skill-menu-item"
+                >
+                  <Eye size={14} strokeWidth={1.5} className="text-[var(--text-muted)]" aria-hidden="true" />
+                  <span className="truncate">Read {label}</span>
+                </button>
+              );
+            })}
 
           {row.kind === 'vault' && (
             <button
@@ -330,13 +385,13 @@ export const SkillActionMenu: React.FC<{
             </button>
           )}
 
-          {(row.kind === 'plugin' || row.kind === 'builtin') && (
+          {pluginCopies.length === 1 && (
             <button
               type="button"
               disabled={busyKey !== null}
               onClick={() => {
                 closeMenu();
-                onStagePlugin(row);
+                onStagePlugin(row, pluginCopies[0].skill_dir);
               }}
               className="skill-menu-item"
             >
@@ -344,6 +399,26 @@ export const SkillActionMenu: React.FC<{
               <span>Copy to Quarantine (fork to Vault)</span>
             </button>
           )}
+
+          {multiPluginCopies &&
+            pluginCopies.map((entry) => {
+              const label = formatPluginCopyLabel(entry, pluginCopies, pluginCopiesDiffer);
+              return (
+                <button
+                  key={`stage:${entry.runtime}:${entry.plugin_id}:${entry.skill_dir}`}
+                  type="button"
+                  disabled={busyKey !== null}
+                  onClick={() => {
+                    closeMenu();
+                    onStagePlugin(row, entry.skill_dir);
+                  }}
+                  className="skill-menu-item"
+                >
+                  <Upload size={14} strokeWidth={1.5} className="text-[var(--text-muted)]" aria-hidden="true" />
+                  <span className="truncate">Fork to Quarantine ({label})</span>
+                </button>
+              );
+            })}
 
           {driftedProj && (
             <button
@@ -397,7 +472,7 @@ export const SkillActionMenu: React.FC<{
               <button
                 type="button"
                 onClick={() => {
-                  onClearGroup(row.itemKey);
+                  onClearGroup(row);
                   closeMenu();
                 }}
                 className="text-[10px] underline hover:text-[var(--text-primary)] normal-case"
@@ -416,7 +491,7 @@ export const SkillActionMenu: React.FC<{
                     key={g.name}
                     type="button"
                     onClick={() => {
-                      onAssignGroup(row.itemKey, g.name, g.colorHex);
+                      onAssignGroup(row, g.name, g.colorHex);
                       closeMenu();
                     }}
                     style={{ '--group-color': g.colorHex } as React.CSSProperties}

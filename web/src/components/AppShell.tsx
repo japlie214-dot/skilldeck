@@ -207,7 +207,7 @@ export const AppShell: React.FC<{
               </span>
             </div>
             <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
-              v{health?.version ?? '0.5.1'}
+              v{health?.version ?? '0.5.2'}
             </span>
           </div>
 
