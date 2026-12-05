@@ -11,7 +11,7 @@ pub use adapters::{AdaptersRegistry, ResolvedTarget, TargetDef};
 pub use config::GlobalConfig;
 pub use db::{
     ActivityRecord, ProfileRecord, ProjectRecord, ProjectionRecord, QuarantineItemRecord,
-    ScanBaselineRecord, SkillRecord, VaultDb, new_uuid_v7, now_rfc3339,
+    ScanBaselineRecord, SkillGroupRecord, SkillRecord, VaultDb, new_uuid_v7, now_rfc3339,
 };
 pub use error::{ExitCode, Result, SkillError};
 pub use frontmatter::{

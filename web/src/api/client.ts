@@ -6,6 +6,7 @@ import type {
   HealthResponse,
   IngestOutcome,
   MatrixResponse,
+  PathInspectResponse,
   PluginDiscoveryResult,
   ProfileRecord,
   ProjectionRecord,
@@ -15,6 +16,7 @@ import type {
   ReconcileSummary,
   ScanBaselineRecord,
   SkillDetailResponse,
+  SkillGroupRecord,
   SkillRecord,
   SyncSummary,
   TargetInfo,
@@ -188,4 +190,22 @@ export const api = {
       scope,
       project_id: scope === 'project' ? projectId ?? null : null,
     }),
+  setSkillGroup: (item_key: string, group_name: string, color_key?: string | null) =>
+    request<SkillGroupRecord>('PUT', '/api/v1/groups', {
+      item_key,
+      group_name,
+      color_key: color_key ?? null,
+    }),
+  deleteSkillGroup: (itemKey: string) =>
+    request<boolean>(
+      'DELETE',
+      `/api/v1/groups/${itemKey.split('/').map(encodeURIComponent).join('/')}`,
+    ),
+  inspectPath: (skillPath: string) =>
+    request<PathInspectResponse>('GET', `/api/v1/inspect?path=${encodeURIComponent(skillPath)}`),
+  inspectPathFile: (skillPath: string, relPath: string) =>
+    request<{ rel_path: string; content: string }>(
+      'GET',
+      `/api/v1/inspect/file?path=${encodeURIComponent(skillPath)}&rel_path=${encodeURIComponent(relPath)}`,
+    ),
 };

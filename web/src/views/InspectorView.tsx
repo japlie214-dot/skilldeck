@@ -16,12 +16,25 @@ import { StatusPill, driftTone, lintTone, riskTone } from '../components/StatusP
 
 type InspectorTab = 'preview' | 'projections' | 'security' | 'budgets';
 
+export type InspectTarget =
+  | { kind: 'vault'; slug: string }
+  | {
+      kind: 'path';
+      path: string;
+      slug: string;
+      originLabel?: string;
+      creator?: string;
+    };
+
 export const InspectorView: React.FC<{
-  slug: string;
+  target: InspectTarget;
+  editInitial?: boolean;
   onBack: () => void;
   onRefreshMatrix: () => Promise<void>;
   onNotify: (msg: string) => void;
-}> = ({ slug, onBack, onRefreshMatrix, onNotify }) => {
+}> = ({ target, onBack, onRefreshMatrix, onNotify }) => {
+  const isReadOnlyPath = target.kind === 'path';
+  const slug = target.slug;
   const [detail, setDetail] = useState<SkillDetailResponse | null>(null);
   const [activeFile, setActiveFile] = useState('SKILL.md');
   const [editorText, setEditorText] = useState('');
@@ -40,27 +53,75 @@ export const InspectorView: React.FC<{
 
   const loadDetailAndFile = async (fileToLoad: string) => {
     try {
-      const [d, f] = await Promise.all([
-        api.getSkill(slug),
-        api.getSkillFile(slug, fileToLoad),
-      ]);
-      setDetail(d);
-      setActiveFile(f.rel_path);
-      setEditorText(f.content);
-      setSavedText(f.content);
+      if (target.kind === 'path') {
+        const [p, f] = await Promise.all([
+          api.inspectPath(target.path),
+          api.inspectPathFile(target.path, fileToLoad),
+        ]);
+        const synthetic: SkillDetailResponse = {
+          skill: {
+            slug: target.slug || p.slug_hint,
+            display_name: p.frontmatter.name,
+            description: p.frontmatter.description,
+            description_chars: p.description_chars,
+            body_tokens_est: p.body_tokens_est,
+            frontmatter_json: JSON.stringify(p.frontmatter),
+            has_scripts: p.files.some((item) => item.rel_path.startsWith('scripts/')),
+            has_openai_yaml: false,
+            source_type: target.originLabel?.toLowerCase() ?? 'local',
+            source_locator: p.path,
+            source_url: null,
+            source_ref: null,
+            source_commit: null,
+            source_skill_path: p.path,
+            vault_hash: target.creator ?? p.creator,
+            lint_status: p.lint_issues.some((i) => i.severity === 'error')
+              ? 'error'
+              : p.lint_issues.length > 0
+                ? 'warn'
+                : 'clean',
+            risk_grade: p.scan_report.risk_grade,
+            created_at: '',
+            updated_at: '',
+          },
+          frontmatter: p.frontmatter,
+          body_markdown: p.body_markdown,
+          files: p.files,
+          projections: [],
+          scan_report: p.scan_report,
+          lint_issues: p.lint_issues,
+          baselines: [],
+          trigger_overlaps: [],
+        };
+        setDetail(synthetic);
+        setActiveFile(f.rel_path);
+        setEditorText(f.content);
+        setSavedText(f.content);
+      } else {
+        const [d, f] = await Promise.all([
+          api.getSkill(target.slug),
+          api.getSkillFile(target.slug, fileToLoad),
+        ]);
+        setDetail(d);
+        setActiveFile(f.rel_path);
+        setEditorText(f.content);
+        setSavedText(f.content);
+      }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Failed to load skill');
     }
   };
 
   useEffect(() => {
+    setDetail(null);
+    setTab('preview');
     loadDetailAndFile('SKILL.md');
-  }, [slug]);
+  }, [target]);
 
-  const isDirty = editorText !== savedText;
+  const isDirty = !isReadOnlyPath && editorText !== savedText;
 
   const handleSave = async () => {
-    if (!detail || saving) return;
+    if (!detail || saving || isReadOnlyPath) return;
     setSaving(true);
     try {
       await api.putSkillFile(slug, activeFile, editorText);
@@ -82,7 +143,10 @@ export const InspectorView: React.FC<{
       return;
     }
     try {
-      const f = await api.getSkillFile(slug, relPath);
+      const f =
+        target.kind === 'path'
+          ? await api.inspectPathFile(target.path, relPath)
+          : await api.getSkillFile(slug, relPath);
       setActiveFile(f.rel_path);
       setEditorText(f.content);
       setSavedText(f.content);
@@ -171,18 +235,24 @@ export const InspectorView: React.FC<{
             className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[13px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
           >
             <ArrowLeft size={14} strokeWidth={1.5} aria-hidden="true" />
-            <span>Matrix</span>
+            <span>Close</span>
           </button>
           <h1 className="text-[18px] font-medium font-mono text-[var(--text-primary)] m-0 truncate">
             {detail.skill.slug}
           </h1>
+          {isReadOnlyPath && (
+            <span className="font-mono text-[11px] px-2 py-0.5 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-muted)]">
+              read-only · {target.originLabel ?? 'external'}
+            </span>
+          )}
           <StatusPill label={detail.skill.risk_grade} tone={riskTone(detail.skill.risk_grade)} />
           <StatusPill label={`lint: ${detail.skill.lint_status}`} tone={lintTone(detail.skill.lint_status)} />
-          <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
-            {detail.skill.vault_hash.slice(0, 19)}
+          <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums truncate max-w-[260px]">
+            {isReadOnlyPath ? detail.skill.source_locator : detail.skill.vault_hash.slice(0, 19)}
           </span>
         </div>
 
+        {!isReadOnlyPath && (
         <div className="flex items-center gap-2">
           {isDirty && (
             <span className="font-mono text-[12px] text-[var(--status-warn)]">• Unsaved</span>
@@ -206,6 +276,7 @@ export const InspectorView: React.FC<{
             <span>Remove</span>
           </button>
         </div>
+        )}
       </div>
 
       {/* 55% / 45% Split Workbench */}
@@ -215,6 +286,7 @@ export const InspectorView: React.FC<{
           <div className="w-[184px] shrink-0 flex flex-col border border-[var(--border-hairline)] rounded-[8px] bg-[var(--bg-surface)] overflow-hidden">
             <div className="flex items-center justify-between px-3 py-2 border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)]">
               <span className="text-[12px] font-medium text-[var(--text-secondary)]">Files</span>
+              {!isReadOnlyPath && (
               <button
                 type="button"
                 onClick={() => setAddingFile((v) => !v)}
@@ -223,6 +295,7 @@ export const InspectorView: React.FC<{
               >
                 <Plus size={14} strokeWidth={1.5} aria-hidden="true" />
               </button>
+              )}
             </div>
 
             {addingFile && (
@@ -275,6 +348,7 @@ export const InspectorView: React.FC<{
             <SkillEditor
               relPath={activeFile}
               value={editorText}
+              readOnly={isReadOnlyPath}
               onChange={setEditorText}
               onSave={handleSave}
             />

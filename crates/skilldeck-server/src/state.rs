@@ -29,8 +29,8 @@ pub struct WorkbenchCacheStore {
 
 pub fn workbench_cache_key(scope: &str, project_id: Option<&str>) -> String {
     match (scope, project_id) {
-        ("project", Some(pid)) if !pid.trim().is_empty() => format!("workbench:project:{}", pid.trim()),
-        _ => "workbench:global".to_string(),
+        ("project", Some(pid)) if !pid.trim().is_empty() => format!("workbench:v2:project:{}", pid.trim()),
+        _ => "workbench:v2:global".to_string(),
     }
 }
 

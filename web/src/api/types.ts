@@ -88,6 +88,7 @@ export interface ProjectionRecord {
 
 export interface MatrixSkillRow {
   skill: SkillRecord;
+  creator: string;
   projections: Record<string, ProjectionRecord>;
   overlap_warnings: string[];
 }
@@ -306,7 +307,11 @@ export interface DiscoveredInstance {
   hash: string;
   display_name: string;
   description: string;
+  description_chars: number;
   body_tokens_est: number;
+  creator: string;
+  risk_grade: RiskGrade;
+  findings: SecurityFinding[];
   warnings: Array<{ code: string; message: string }>;
 }
 
@@ -345,6 +350,7 @@ export interface PluginSkillEntry {
   plugin_id: string;
   plugin_name: string;
   plugin_version: string | null;
+  creator: string;
   enabled: boolean;
   skill_slug: string;
   display_name: string;
@@ -370,6 +376,26 @@ export interface PluginDiscoveryResult {
   warnings: string[];
 }
 
+export interface SkillGroupRecord {
+  item_key: string;
+  group_name: string;
+  color_key: string | null;
+  updated_at: string;
+}
+
+export interface PathInspectResponse {
+  path: string;
+  slug_hint: string;
+  frontmatter: SkillFrontmatter;
+  body_markdown: string;
+  description_chars: number;
+  body_tokens_est: number;
+  creator: string;
+  files: SkillFileEntry[];
+  scan_report: ScanReport;
+  lint_issues: LintIssue[];
+}
+
 export interface WorkbenchSnapshot {
   scope: 'global' | 'project';
   project_id: string | null;
@@ -384,6 +410,7 @@ export interface WorkbenchSnapshot {
   quarantine: QuarantineItemRecord[];
   projects: ProjectSummary[];
   profiles: ProfileRecord[];
+  groups: SkillGroupRecord[];
 }
 
 export interface WorkbenchRefreshResponse {

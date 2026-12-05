@@ -81,6 +81,28 @@ pub struct SkillFrontmatter {
     pub extra: BTreeMap<String, serde_yaml_ng::Value>,
 }
 
+impl SkillFrontmatter {
+    /// Extracts creator / author attribution from `metadata` (`author`, `creator`, `owner`, `publisher`)
+    /// or top-level frontmatter extension fields.
+    pub fn creator_hint(&self) -> Option<String> {
+        for key in ["author", "creator", "owner", "publisher"] {
+            if let Some(v) = self.metadata.get(key) {
+                let trimmed = v.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+            if let Some(v) = self.extra.get(key).and_then(|val| val.as_str()) {
+                let trimmed = v.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+        None
+    }
+}
+
 /// Result of parsing a `SKILL.md` file after BOM removal and CRLF normalization.
 #[derive(Debug, Clone)]
 pub struct ParsedSkillMd {

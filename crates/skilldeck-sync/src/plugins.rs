@@ -15,6 +15,8 @@ pub struct PluginSkillEntry {
     pub plugin_id: String,
     pub plugin_name: String,
     pub plugin_version: Option<String>,
+    #[serde(default)]
+    pub creator: String,
     pub enabled: bool,
     pub skill_slug: String,
     pub display_name: String,
@@ -530,11 +532,19 @@ fn collect_skills_from_plugin_root(
         let already_in_vault = vault_hash.is_some();
         let vault_matches_hash = vault_hash.is_some_and(|vh| vh == &content_hash);
 
+        let manifest_author = read_plugin_manifest_author(install_dir);
+        let creator = parsed
+            .frontmatter
+            .creator_hint()
+            .or_else(|| manifest_author.clone())
+            .unwrap_or_else(|| derive_plugin_creator(plugin_id));
+
         skills.push(PluginSkillEntry {
             runtime: runtime.to_string(),
             plugin_id: plugin_id.to_string(),
             plugin_name: plugin_name.to_string(),
             plugin_version: plugin_version.clone(),
+            creator,
             enabled,
             skill_slug: slug.to_string(),
             display_name: parsed.frontmatter.name,
@@ -554,9 +564,65 @@ fn collect_skills_from_plugin_root(
 }
 
 #[derive(Deserialize)]
+#[serde(untagged)]
+enum ManifestAuthorField {
+    Str(String),
+    Obj { name: Option<String> },
+}
+
+impl ManifestAuthorField {
+    fn as_name(&self) -> Option<String> {
+        match self {
+            Self::Str(s) => {
+                let t = s.trim();
+                (!t.is_empty()).then(|| t.to_string())
+            }
+            Self::Obj { name } => name.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+        }
+    }
+}
+
+#[derive(Deserialize)]
 struct PluginManifestJson {
     name: Option<String>,
     version: Option<String>,
+    author: Option<ManifestAuthorField>,
+}
+
+fn read_plugin_manifest_author(dir: &Path) -> Option<String> {
+    for rel in [".claude-plugin/plugin.json", "plugin.json"] {
+        let p = dir.join(rel);
+        if p.is_file()
+            && let Ok(raw) = std::fs::read_to_string(&p)
+            && let Ok(m) = serde_json::from_str::<PluginManifestJson>(&raw)
+            && let Some(author) = m.author.and_then(|a| a.as_name())
+        {
+            return Some(author);
+        }
+    }
+    None
+}
+
+fn derive_plugin_creator(plugin_id: &str) -> String {
+    if plugin_id == "antigravity-builtin" {
+        return "Antigravity Built-in".into();
+    }
+    if let Some((_, owner)) = plugin_id.split_once('@') {
+        let trimmed = owner.trim();
+        if trimmed.eq_ignore_ascii_case("My Uploads") || trimmed.eq_ignore_ascii_case("my-uploads") {
+            return "You".into();
+        }
+        if trimmed.eq_ignore_ascii_case("knowledge-work-plugins") {
+            return "Anthropic / Knowledge Work".into();
+        }
+        if trimmed.eq_ignore_ascii_case("claude-plugins-official") {
+            return "Anthropic Official".into();
+        }
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    "Community Plugin".into()
 }
 
 fn read_plugin_manifest(dir: &Path) -> Option<(String, Option<String>)> {
@@ -734,9 +800,17 @@ mod tests {
         assert_eq!(unslop.runtime, "claude-code");
         assert!(!unslop.enabled);
         assert_eq!(unslop.plugin_version.as_deref(), Some("1.0.0"));
+        assert_eq!(unslop.creator, "heydamir");
 
         let kanban = result.skills.iter().find(|s| s.skill_slug == "kanban").unwrap();
         assert_eq!(kanban.runtime, "antigravity");
         assert!(kanban.enabled);
+
+        let agy_custom = result
+            .skills
+            .iter()
+            .find(|s| s.skill_slug == "agy-customizations")
+            .unwrap();
+        assert_eq!(agy_custom.creator, "Antigravity Built-in");
     }
 }

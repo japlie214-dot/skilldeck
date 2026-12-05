@@ -506,4 +506,166 @@ mod tests {
             .unwrap();
         assert_eq!(manual.status(), StatusCode::OK);
     }
+
+    #[tokio::test]
+    async fn groups_and_inspect_endpoints_enforce_policy_and_persist() {
+        let tmp = tempdir().unwrap();
+        let layout = VaultLayout::from_home(tmp.path().join("vault")).unwrap();
+        layout.ensure_dirs().unwrap();
+        let db = VaultDb::open(&layout.vault_db()).unwrap();
+
+        // Create a canonical skill in store_dir for inspection test
+        let demo_dir = layout.skill_dir("demo-skill");
+        std::fs::create_dir_all(&demo_dir).unwrap();
+        std::fs::write(
+            demo_dir.join("SKILL.md"),
+            "---\nname: demo-skill\ndescription: Helps test inspection.\nmetadata:\n  author: Tester\n---\n# Demo\n",
+        )
+        .unwrap();
+
+        let state = AppState {
+            home: layout.home.clone(),
+            layout: layout.clone(),
+            db: Arc::new(Mutex::new(db)),
+            sync_lock: Arc::new(tokio::sync::Mutex::new(())),
+            workbench_cache: Arc::new(Mutex::new(WorkbenchCacheStore::default())),
+            bound_port: 3847,
+        };
+        let app = build_router(state);
+
+        // 1. Negative: empty group name -> 400
+        let bad_group = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/v1/groups")
+                    .header(header::HOST, "127.0.0.1:3847")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::ORIGIN, "http://127.0.0.1:3847")
+                    .header("x-skilldeck-client", "ui")
+                    .body(Body::from(r#"{"item_key":"vault:demo-skill","group_name":"   "}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_group.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Positive: set custom group and verify it appears in /api/v1/workbench
+        let set_group = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/v1/groups")
+                    .header(header::HOST, "127.0.0.1:3847")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::ORIGIN, "http://127.0.0.1:3847")
+                    .header("x-skilldeck-client", "ui")
+                    .body(Body::from(
+                        r#"{"item_key":"vault:demo-skill","group_name":"Favorites","color_key":"teal"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(set_group.status(), StatusCode::OK);
+
+        let wb = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/workbench?scope=global&cache_only=1")
+                    .header(header::HOST, "127.0.0.1:3847")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wb.status(), StatusCode::OK);
+        let wb_bytes = axum::body::to_bytes(wb.into_body(), 16 * 1024 * 1024)
+            .await
+            .unwrap();
+        let wb_json: serde_json::Value = serde_json::from_slice(&wb_bytes).unwrap();
+        assert_eq!(wb_json["data"]["groups"][0]["group_name"], "Favorites");
+
+        // 3. Delete group
+        let del_group = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/v1/groups/vault:demo-skill")
+                    .header(header::HOST, "127.0.0.1:3847")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::ORIGIN, "http://127.0.0.1:3847")
+                    .header("x-skilldeck-client", "ui")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_group.status(), StatusCode::OK);
+
+        // 4. Negative: inspect arbitrary non-skill path -> 409 CONFLICT (BlockedByPolicy)
+        let outside = tmp.path().join("outside-secret");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("SKILL.md"), "---\nname: x\ndescription: y\n---\n").unwrap();
+        let outside_uri = format!(
+            "/api/v1/inspect?path={}",
+            outside.to_string_lossy().replace('\\', "/")
+        );
+        let denied = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&outside_uri)
+                    .header(header::HOST, "127.0.0.1:3847")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::CONFLICT);
+
+        // 5. Positive: inspect skill directory in store_dir returns creator + body
+        let ok_uri = format!(
+            "/api/v1/inspect?path={}",
+            demo_dir.to_string_lossy().replace('\\', "/")
+        );
+        let inspected = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&ok_uri)
+                    .header(header::HOST, "127.0.0.1:3847")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(inspected.status(), StatusCode::OK);
+        let insp_bytes = axum::body::to_bytes(inspected.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let insp_json: serde_json::Value = serde_json::from_slice(&insp_bytes).unwrap();
+        assert_eq!(insp_json["data"]["creator"], "Tester");
+
+        // 6. Negative: inspect file path traversal -> 400 BAD_REQUEST
+        let trav_uri = format!(
+            "/api/v1/inspect/file?path={}&rel_path=../../vault.db",
+            demo_dir.to_string_lossy().replace('\\', "/")
+        );
+        let trav = app
+            .oneshot(
+                Request::builder()
+                    .uri(&trav_uri)
+                    .header(header::HOST, "127.0.0.1:3847")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(trav.status(), StatusCode::BAD_REQUEST);
+    }
 }

@@ -13,8 +13,8 @@ use std::path::PathBuf;
 
 use skilldeck_core::{
     LockEntry, ProfileRecord, ProjectRecord, ProjectionRecord, ResolvedTarget, ScanBaselineRecord,
-    SkillError, SkillFrontmatter, SkillLockfile, SkillRecord, SkillSlug, new_uuid_v7,
-    normalize_path_key, now_rfc3339, parse_skill_md, serialize_skill_md,
+    SkillError, SkillFrontmatter, SkillGroupRecord, SkillLockfile, SkillRecord, SkillSlug,
+    new_uuid_v7, normalize_path_key, now_rfc3339, parse_skill_md, serialize_skill_md,
     validate_single_segment_id, validate_skill_rel_path,
 };
 use skilldeck_lint::{
@@ -41,6 +41,10 @@ pub fn api_router() -> Router<AppState> {
         .route("/api/v1/health", get(get_health))
         .route("/api/v1/workbench", get(get_workbench))
         .route("/api/v1/workbench/refresh", post(post_workbench_refresh))
+        .route("/api/v1/groups", put(put_skill_group))
+        .route("/api/v1/groups/{*item_key}", delete(delete_skill_group))
+        .route("/api/v1/inspect", get(inspect_skill_path))
+        .route("/api/v1/inspect/file", get(inspect_skill_file))
         .route("/api/v1/targets", get(get_targets))
         .route("/api/v1/matrix", get(get_matrix))
         .route("/api/v1/reconcile", post(post_reconcile))
@@ -175,6 +179,8 @@ struct MatrixQuery {
 #[derive(Clone, Serialize, Deserialize)]
 struct MatrixSkillRow {
     skill: SkillRecord,
+    #[serde(default)]
+    creator: String,
     projections: BTreeMap<String, ProjectionRecord>,
     overlap_warnings: Vec<String>,
 }
@@ -268,9 +274,11 @@ fn build_matrix_data(
                 ));
             }
         }
-        overlap_inputs.push((skill.slug.clone(), skill.description.clone(), active_targets));
+            overlap_inputs.push((skill.slug.clone(), skill.description.clone(), active_targets));
+        let creator = derive_vault_skill_creator(&skill);
         rows.push(MatrixSkillRow {
             skill,
+            creator,
             projections: proj_map,
             overlap_warnings,
         });
@@ -909,6 +917,8 @@ struct WorkbenchPayload {
     quarantine: Vec<skilldeck_core::QuarantineItemRecord>,
     projects: Vec<ProjectSummary>,
     profiles: Vec<ProfileRecord>,
+    #[serde(default)]
+    groups: Vec<SkillGroupRecord>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -983,6 +993,7 @@ fn build_fast_workbench_payload(
     let quarantine = db.list_quarantine_items()?;
     let projects = build_projects_data(db)?;
     let profiles = db.list_profiles()?;
+    let groups = db.list_skill_groups()?;
 
     let vaulted_slugs: BTreeSet<&str> = matrix.rows.iter().map(|r| r.skill.slug.as_str()).collect();
     let (adopt_scan, plugins, cached_at) = if let Some(prev) = existing {
@@ -1009,6 +1020,7 @@ fn build_fast_workbench_payload(
         quarantine,
         projects,
         profiles,
+        groups,
     })
 }
 
@@ -1027,6 +1039,7 @@ fn build_full_workbench_payload(
     let quarantine = db.list_quarantine_items()?;
     let projects = build_projects_data(db)?;
     let profiles = db.list_profiles()?;
+    let groups = db.list_skill_groups()?;
 
     Ok(WorkbenchPayload {
         scope: scope.to_string(),
@@ -1039,6 +1052,7 @@ fn build_full_workbench_payload(
         quarantine,
         projects,
         profiles,
+        groups,
     })
 }
 
@@ -1234,6 +1248,229 @@ async fn post_workbench_refresh(
         started,
         cached_at,
     }))
+}
+
+fn derive_vault_skill_creator(skill: &SkillRecord) -> String {
+    if let Ok(fm) = serde_json::from_str::<SkillFrontmatter>(&skill.frontmatter_json)
+        && let Some(c) = fm.creator_hint()
+    {
+        return c;
+    }
+    if let Some(url) = &skill.source_url {
+        let stripped = url.trim_start_matches("https://").trim_start_matches("http://");
+        let mut parts = stripped.split('/');
+        let _host = parts.next();
+        if let Some(owner) = parts.next().filter(|s| !s.is_empty()) {
+            return owner.to_string();
+        }
+    }
+    match skill.source_type.as_str() {
+        "local" | "adopted" => "You (Local)".into(),
+        "archive" => "Archive".into(),
+        other => other.to_string(),
+    }
+}
+
+#[derive(Deserialize)]
+struct SetGroupReq {
+    item_key: String,
+    group_name: String,
+    color_key: Option<String>,
+}
+
+async fn put_skill_group(
+    State(state): State<AppState>,
+    Json(req): Json<SetGroupReq>,
+) -> Result<Json<ApiEnvelope<SkillGroupRecord>>, ApiError> {
+    let db_arc = state.db.clone();
+    let rec = run_blocking(move || {
+        let db = db_arc.lock().expect("db mutex");
+        db.set_skill_group(&req.item_key, &req.group_name, req.color_key.as_deref())
+    })
+    .await?;
+    Ok(ok_json(rec))
+}
+
+async fn delete_skill_group(
+    State(state): State<AppState>,
+    Path(item_key): Path<String>,
+) -> Result<Json<ApiEnvelope<bool>>, ApiError> {
+    let db_arc = state.db.clone();
+    let deleted = run_blocking(move || {
+        let db = db_arc.lock().expect("db mutex");
+        db.delete_skill_group(&item_key)
+    })
+    .await?;
+    Ok(ok_json(deleted))
+}
+
+#[derive(Deserialize)]
+struct InspectPathQuery {
+    path: String,
+}
+
+#[derive(Deserialize)]
+struct InspectFileQuery {
+    path: String,
+    rel_path: String,
+}
+
+#[derive(Serialize)]
+struct PathInspectResponse {
+    path: String,
+    slug_hint: String,
+    frontmatter: SkillFrontmatter,
+    body_markdown: String,
+    description_chars: usize,
+    body_tokens_est: usize,
+    creator: String,
+    files: Vec<SkillFileEntry>,
+    scan_report: ScanReport,
+    lint_issues: Vec<LintIssue>,
+}
+
+fn is_allowed_skill_dir(state: &AppState, candidate: &std::path::Path) -> Result<PathBuf, SkillError> {
+    let norm_cand = normalize_path_key(candidate);
+    if let Ok(cache) = state.workbench_cache.lock() {
+        for entry in cache.entries.values() {
+            if let Some(raw) = &entry.snapshot_json
+                && let Ok(p) = serde_json::from_str::<WorkbenchPayload>(raw)
+            {
+                if p.plugins
+                    .skills
+                    .iter()
+                    .any(|s| normalize_path_key(std::path::Path::new(&s.skill_dir)) == norm_cand)
+                {
+                    return Ok(candidate.to_path_buf());
+                }
+                if p.adopt_scan
+                    .ready
+                    .iter()
+                    .flat_map(|g| &g.instances)
+                    .any(|i| normalize_path_key(std::path::Path::new(&i.path)) == norm_cand)
+                    || p.adopt_scan
+                        .conflicts
+                        .iter()
+                        .flat_map(|g| &g.instances)
+                        .any(|i| normalize_path_key(std::path::Path::new(&i.path)) == norm_cand)
+                {
+                    return Ok(candidate.to_path_buf());
+                }
+            }
+        }
+    }
+
+    if let Ok(store_canon) = std::fs::canonicalize(state.layout.store_dir())
+        && let Ok(cand_canon) = std::fs::canonicalize(candidate)
+        && cand_canon.starts_with(&store_canon)
+        && cand_canon != store_canon
+    {
+        return Ok(cand_canon);
+    }
+
+    let registry = state.load_registry()?;
+    let db = state.db.lock().expect("db mutex");
+    let plugins = scan_plugin_skills(&db, &state.layout)?;
+    if plugins
+        .skills
+        .iter()
+        .any(|s| normalize_path_key(std::path::Path::new(&s.skill_dir)) == norm_cand)
+    {
+        return Ok(candidate.to_path_buf());
+    }
+    let adopt = scan_adoptable(&db, &registry, true)?;
+    if adopt
+        .ready
+        .iter()
+        .flat_map(|g| &g.instances)
+        .any(|i| normalize_path_key(std::path::Path::new(&i.path)) == norm_cand)
+        || adopt
+            .conflicts
+            .iter()
+            .flat_map(|g| &g.instances)
+            .any(|i| normalize_path_key(std::path::Path::new(&i.path)) == norm_cand)
+    {
+        return Ok(candidate.to_path_buf());
+    }
+    Err(SkillError::BlockedByPolicy(
+        "path is not a recognized local or plugin skill directory".into(),
+    ))
+}
+
+async fn inspect_skill_path(
+    State(state): State<AppState>,
+    Query(q): Query<InspectPathQuery>,
+) -> Result<Json<ApiEnvelope<PathInspectResponse>>, ApiError> {
+    let st = state.clone();
+    let res = run_blocking(move || {
+        let dir = is_allowed_skill_dir(&st, std::path::Path::new(&q.path))?;
+        let skill_md = dir.join("SKILL.md");
+        if !skill_md.is_file() {
+            return Err(SkillError::NotFound("SKILL.md not found".into()));
+        }
+        let raw = std::fs::read_to_string(&skill_md)?;
+        let parsed = parse_skill_md(&raw)?;
+        let creator = parsed
+            .frontmatter
+            .creator_hint()
+            .unwrap_or_else(|| "Discovered".into());
+        let engine = RuleEngine::load_with_user_dir(Some(&st.layout.rules_dir()))?;
+        let scan_report = scan_skill_dir(&dir, &engine, &[])?;
+        let registry = st.load_registry()?;
+        let resolved = registry.resolve_all();
+        let config = st.load_config()?;
+        let slug_hint = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| parsed.frontmatter.name.clone());
+        let lint_issues = lint_single_skill(&slug_hint, &dir, &[], &resolved, &config);
+        let mut files = Vec::new();
+        for (rel_path, abs) in collect_regular_files_sorted(&dir)? {
+            let size_bytes = std::fs::metadata(abs).map(|m| m.len()).unwrap_or(0);
+            files.push(SkillFileEntry {
+                rel_path,
+                size_bytes,
+            });
+        }
+        Ok(PathInspectResponse {
+            path: dir.to_string_lossy().to_string(),
+            slug_hint,
+            frontmatter: parsed.frontmatter,
+            body_markdown: parsed.body,
+            description_chars: parsed.description_chars,
+            body_tokens_est: parsed.body_tokens_est,
+            creator,
+            files,
+            scan_report,
+            lint_issues,
+        })
+    })
+    .await?;
+    Ok(ok_json(res))
+}
+
+async fn inspect_skill_file(
+    State(state): State<AppState>,
+    Query(q): Query<InspectFileQuery>,
+) -> Result<Json<ApiEnvelope<FileContentResponse>>, ApiError> {
+    let rel_display = q.rel_path.clone();
+    let rel = validate_skill_rel_path(&q.rel_path)?;
+    let st = state.clone();
+    let res = run_blocking(move || {
+        let dir = is_allowed_skill_dir(&st, std::path::Path::new(&q.path))?;
+        let full = dir.join(&rel);
+        if !full.is_file() {
+            return Err(SkillError::NotFound(format!("file '{}' not found", rel_display)));
+        }
+        let content = std::fs::read_to_string(&full)
+            .map_err(|e| SkillError::InvalidArgs(format!("file is not valid UTF-8 text: {}", e)))?;
+        Ok(FileContentResponse {
+            rel_path: rel.to_string_lossy().replace('\\', "/"),
+            content,
+        })
+    })
+    .await?;
+    Ok(ok_json(res))
 }
 
 async fn post_quarantine_ingest(

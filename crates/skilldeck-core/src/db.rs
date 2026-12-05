@@ -137,8 +137,22 @@ CREATE TABLE workbench_cache (
 );
 "#;
 
-static MIGRATIONS: LazyLock<Migrations<'static>> =
-    LazyLock::new(|| Migrations::from_iter([M::up(MIGRATION_1_SQL), M::up(MIGRATION_2_SQL)]));
+const MIGRATION_3_SQL: &str = r#"
+CREATE TABLE skill_groups (
+    item_key    TEXT PRIMARY KEY,
+    group_name  TEXT NOT NULL,
+    color_key   TEXT,
+    updated_at  TEXT NOT NULL
+);
+"#;
+
+static MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
+    Migrations::from_iter([
+        M::up(MIGRATION_1_SQL),
+        M::up(MIGRATION_2_SQL),
+        M::up(MIGRATION_3_SQL),
+    ])
+});
 
 pub fn now_rfc3339() -> String {
     time::OffsetDateTime::now_utc()
@@ -245,6 +259,14 @@ pub struct ActivityRecord {
     pub target_id: Option<String>,
     pub summary: String,
     pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SkillGroupRecord {
+    pub item_key: String,
+    pub group_name: String,
+    pub color_key: Option<String>,
+    pub updated_at: String,
 }
 
 /// SQLite persistence wrapper for `vault.db`.
@@ -961,6 +983,72 @@ impl VaultDb {
     pub fn clear_workbench_cache(&self) -> Result<()> {
         self.conn.execute("DELETE FROM workbench_cache", [])?;
         Ok(())
+    }
+
+    // === Custom Skill Groups ===
+
+    pub fn list_skill_groups(&self) -> Result<Vec<SkillGroupRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT item_key, group_name, color_key, updated_at FROM skill_groups ORDER BY group_name, item_key",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(SkillGroupRecord {
+                item_key: r.get(0)?,
+                group_name: r.get(1)?,
+                color_key: r.get(2)?,
+                updated_at: r.get(3)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn set_skill_group(
+        &self,
+        item_key: &str,
+        group_name: &str,
+        color_key: Option<&str>,
+    ) -> Result<SkillGroupRecord> {
+        let now = now_rfc3339();
+        let trimmed_key = item_key.trim();
+        let trimmed_group = group_name.trim();
+        if trimmed_key.is_empty() || trimmed_key.len() > 256 {
+            return Err(crate::SkillError::InvalidArgs(
+                "item_key must be between 1 and 256 characters".into(),
+            ));
+        }
+        if trimmed_group.is_empty() || trimmed_group.len() > 64 {
+            return Err(crate::SkillError::InvalidArgs(
+                "group_name must be between 1 and 64 characters".into(),
+            ));
+        }
+        let clean_color = color_key
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty());
+
+        self.conn.execute(
+            "INSERT INTO skill_groups (item_key, group_name, color_key, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(item_key) DO UPDATE SET
+               group_name = excluded.group_name,
+               color_key = excluded.color_key,
+               updated_at = excluded.updated_at",
+            params![trimmed_key, trimmed_group, clean_color, now],
+        )?;
+        Ok(SkillGroupRecord {
+            item_key: trimmed_key.to_string(),
+            group_name: trimmed_group.to_string(),
+            color_key: clean_color,
+            updated_at: now,
+        })
+    }
+
+    pub fn delete_skill_group(&self, item_key: &str) -> Result<bool> {
+        let count = self.conn.execute(
+            "DELETE FROM skill_groups WHERE item_key = ?1",
+            params![item_key],
+        )?;
+        Ok(count > 0)
     }
 }
 

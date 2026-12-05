@@ -6,7 +6,6 @@ import {
   Grid2x2,
   Monitor,
   Moon,
-  Plug,
   RefreshCw,
   ShieldAlert,
   Sun,
@@ -16,7 +15,6 @@ import type { HealthResponse, ProjectSummary } from '../api/types';
 
 export type WorkbenchSectionId =
   | 'section-matrix'
-  | 'section-plugins'
   | 'section-quarantine'
   | 'section-workspaces';
 
@@ -44,8 +42,7 @@ function applyScheme(mode: ColorSchemeMode) {
 
 export const AppShell: React.FC<{
   health: HealthResponse | null;
-  localAdoptCount: number;
-  pluginsCount: number;
+  totalSkillsCount: number;
   projects: ProjectSummary[];
   scope: 'global' | 'project';
   selectedProjectId: string | null;
@@ -63,8 +60,7 @@ export const AppShell: React.FC<{
   children: React.ReactNode;
 }> = ({
   health,
-  localAdoptCount,
-  pluginsCount,
+  totalSkillsCount,
   projects,
   scope,
   selectedProjectId,
@@ -85,6 +81,8 @@ export const AppShell: React.FC<{
   const [copiedHome, setCopiedHome] = useState(false);
   const [activeSection, setActiveSection] = useState<WorkbenchSectionId>('section-matrix');
   const [nowTick, setNowTick] = useState(() => Date.now());
+  const [justUpdated, setJustUpdated] = useState(false);
+  const prevCachedAtRef = useRef<string | null>(cachedAt);
   const mainRef = useRef<HTMLElement | null>(null);
   const navRef = useRef<HTMLElement | null>(null);
 
@@ -92,7 +90,17 @@ export const AppShell: React.FC<{
     applyScheme(scheme);
   }, [scheme]);
 
-  // Refresh relative "Cached X ago" label cleanly every 15s
+  // Flash crisp "Updated just now" pill briefly when background refresh delivers new snapshot
+  useEffect(() => {
+    if (cachedAt && prevCachedAtRef.current && cachedAt !== prevCachedAtRef.current) {
+      setJustUpdated(true);
+      const t = window.setTimeout(() => setJustUpdated(false), 3000);
+      prevCachedAtRef.current = cachedAt;
+      return () => window.clearTimeout(t);
+    }
+    prevCachedAtRef.current = cachedAt;
+  }, [cachedAt]);
+
   useEffect(() => {
     const id = window.setInterval(() => setNowTick(Date.now()), 15_000);
     return () => window.clearInterval(id);
@@ -125,7 +133,6 @@ export const AppShell: React.FC<{
 
     const sectionIds: WorkbenchSectionId[] = [
       'section-matrix',
-      'section-plugins',
       'section-quarantine',
       'section-workspaces',
     ];
@@ -187,7 +194,7 @@ export const AppShell: React.FC<{
       </a>
 
       {/* Left Rail */}
-      <aside className="w-[228px] shrink-0 flex flex-col justify-between bg-[var(--bg-rail)] border-r border-[var(--border-hairline)] p-3">
+      <aside className="w-[210px] shrink-0 flex flex-col justify-between bg-[var(--bg-rail)] border-r border-[var(--border-hairline)] p-3">
         <div className="flex flex-col gap-5">
           <div className="flex items-center justify-between px-2 pt-1">
             <div className="flex items-center gap-2">
@@ -200,7 +207,7 @@ export const AppShell: React.FC<{
               </span>
             </div>
             <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
-              v{health?.version ?? '0.3.0'}
+              v{health?.version ?? '0.4.0'}
             </span>
           </div>
 
@@ -217,33 +224,10 @@ export const AppShell: React.FC<{
             >
               <span className="flex items-center gap-2.5">
                 <Grid2x2 size={16} strokeWidth={1.5} className="text-[var(--text-muted)]" aria-hidden="true" />
-                <span>Matrix</span>
-              </span>
-              <span className="flex items-center gap-1 font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
-                <span>{health?.skills_count ?? 0}</span>
-                {localAdoptCount > 0 && (
-                  <span
-                    className="px-1 rounded-[4px] bg-[var(--bg-subtle)] text-[var(--status-warn)]"
-                    title={`${localAdoptCount} unmanaged local skill(s) ready to adopt`}
-                  >
-                    +{localAdoptCount}
-                  </span>
-                )}
-              </span>
-            </a>
-
-            <a
-              href="#section-plugins"
-              aria-current={activeSection === 'section-plugins' ? 'true' : 'false'}
-              onClick={(e) => jumpToSection(e, 'section-plugins')}
-              className={navLinkClass('section-plugins')}
-            >
-              <span className="flex items-center gap-2.5">
-                <Plug size={16} strokeWidth={1.5} className="text-[var(--text-muted)]" aria-hidden="true" />
-                <span>Plugins</span>
+                <span>All skills</span>
               </span>
               <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
-                {pluginsCount}
+                {totalSkillsCount}
               </span>
             </a>
 
@@ -321,7 +305,7 @@ export const AppShell: React.FC<{
 
       {/* Main Column */}
       <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
-        <header className="h-12 shrink-0 flex items-center justify-between gap-4 px-5 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)]">
+        <header className="relative h-12 shrink-0 flex items-center justify-between gap-4 px-5 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)]">
           <div className="flex items-center gap-3 min-w-0">
             <label htmlFor="scope-select" className="text-[12px] text-[var(--text-muted)]">
               Scope
@@ -348,26 +332,33 @@ export const AppShell: React.FC<{
             </select>
 
             <span
-              className="hidden sm:inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] font-mono text-[11px] text-[var(--text-muted)] tabular-nums shrink-0"
+              role="status"
+              aria-live="polite"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[5px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] font-mono text-[11px] text-[var(--text-secondary)] tabular-nums shrink-0"
               title={
                 cachedAt
                   ? `Snapshot timestamp: ${cachedAt}${fromCache ? ' (served from cache)' : ''}`
-                  : 'Waiting for first background scan'
+                  : 'Running initial background check'
               }
             >
-              {backgroundRefreshing && (
-                <span
-                  className="w-1.5 h-1.5 rounded-full bg-[var(--status-warn)] animate-pulse"
-                  aria-hidden="true"
-                />
+              {backgroundRefreshing ? (
+                <>
+                  <RefreshCw size={11} strokeWidth={2} className="text-[var(--status-warn)] animate-spin" aria-hidden="true" />
+                  <span>
+                    {cachedAt ? `Checking updates… (cached ${cacheAgeLabel})` : 'Checking in background…'}
+                  </span>
+                </>
+              ) : justUpdated ? (
+                <>
+                  <span className="w-2 h-2 rounded-full bg-[var(--status-synced)] animate-ping" aria-hidden="true" />
+                  <span className="text-[var(--status-synced)]">Synced to latest cache</span>
+                </>
+              ) : (
+                <>
+                  <span className="w-1.5 h-1.5 rounded-full bg-[var(--status-synced)]" aria-hidden="true" />
+                  <span>Cached {cacheAgeLabel}</span>
+                </>
               )}
-              <span>
-                {backgroundRefreshing
-                  ? cachedAt
-                    ? `Updating in background · cached ${cacheAgeLabel}`
-                    : 'Retrieving initial data in background…'
-                  : `Cached ${cacheAgeLabel}`}
-              </span>
             </span>
 
             {statusMessage && (
@@ -386,7 +377,7 @@ export const AppShell: React.FC<{
               type="button"
               onClick={onRefresh}
               disabled={busyAction !== null}
-              title="Keep displaying cached data while updating targets, drift, local skills, and plugins in the background"
+              title="Keep displaying cached data while checking for changes in the background"
               className="inline-flex items-center gap-1.5 h-8 px-3 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[13px] text-[var(--text-primary)] hover:bg-[var(--bg-raised)] disabled:opacity-50 transition-colors duration-150"
             >
               <RefreshCw
@@ -424,6 +415,13 @@ export const AppShell: React.FC<{
               )}
             </button>
           </div>
+
+          {/* Animated progress sweep while background check runs */}
+          {backgroundRefreshing && (
+            <div className="bg-sync-track" aria-hidden="true">
+              <div className="bg-sync-bar" />
+            </div>
+          )}
         </header>
 
         <main

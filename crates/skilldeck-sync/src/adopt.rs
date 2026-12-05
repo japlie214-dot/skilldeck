@@ -7,6 +7,7 @@ use skilldeck_core::{
     SkillRecord, SkillSlug, SlugWarning, VaultDb, VaultLayout, expand_tilde, new_uuid_v7,
     normalize_path_key, now_rfc3339, parse_skill_md,
 };
+use skilldeck_lint::{RuleEngine, SecurityFinding, Severity, scan_skill_dir};
 
 use crate::diff::{DirectoryDiff, diff_skill_dirs};
 use crate::fs_ops::copy_skill_dir;
@@ -23,7 +24,15 @@ pub struct DiscoveredInstance {
     pub hash: String,
     pub display_name: String,
     pub description: String,
+    #[serde(default)]
+    pub description_chars: usize,
     pub body_tokens_est: usize,
+    #[serde(default)]
+    pub creator: String,
+    #[serde(default)]
+    pub risk_grade: Severity,
+    #[serde(default)]
+    pub findings: Vec<SecurityFinding>,
     pub warnings: Vec<SlugWarning>,
 }
 
@@ -71,6 +80,7 @@ pub fn scan_adoptable(
     include_projects: bool,
 ) -> Result<AdoptScanResult> {
     let resolved = registry.resolve_all();
+    let engine = RuleEngine::load_with_user_dir(None)?;
     let mut grouped: BTreeMap<String, Vec<DiscoveredInstance>> = BTreeMap::new();
     let mut skipped_invalid = Vec::new();
 
@@ -96,6 +106,7 @@ pub fn scan_adoptable(
                     target,
                     "global",
                     None,
+                    &engine,
                     &mut grouped,
                     &mut skipped_invalid,
                 )?;
@@ -118,6 +129,7 @@ pub fn scan_adoptable(
                         target,
                         "project",
                         Some(project.id.clone()),
+                        &engine,
                         &mut grouped,
                         &mut skipped_invalid,
                     )?;
@@ -199,6 +211,7 @@ fn crawl_target_root(
     target: &ResolvedTarget,
     scope: &str,
     project_id: Option<String>,
+    engine: &RuleEngine,
     grouped: &mut BTreeMap<String, Vec<DiscoveredInstance>>,
     skipped_invalid: &mut Vec<String>,
 ) -> Result<()> {
@@ -250,6 +263,15 @@ fn crawl_target_root(
             }
         };
 
+        let (risk_grade, findings) = match scan_skill_dir(&path, engine, &[]) {
+            Ok(rep) => (rep.risk_grade, rep.findings),
+            Err(_) => (Severity::Clean, Vec::new()),
+        };
+        let creator = parsed
+            .frontmatter
+            .creator_hint()
+            .unwrap_or_else(|| "You (Local)".into());
+
         grouped.entry(slug.to_string()).or_default().push(DiscoveredInstance {
             target_id: target.def.id.clone(),
             target_label: target.def.label.clone(),
@@ -260,7 +282,11 @@ fn crawl_target_root(
             hash,
             display_name: parsed.frontmatter.name,
             description: parsed.frontmatter.description,
+            description_chars: parsed.description_chars,
             body_tokens_est: parsed.body_tokens_est,
+            creator,
+            risk_grade,
+            findings,
             warnings,
         });
     }

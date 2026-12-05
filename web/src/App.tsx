@@ -1,29 +1,28 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from './api/client';
 import { loadCachedWorkbench, saveCachedWorkbench } from './api/cache';
+import { normalizeWorkbenchRows, type UnifiedSkillRow } from './api/grouping';
 import type { WorkbenchSnapshot } from './api/types';
 import { AppShell } from './components/AppShell';
-import { InspectorView } from './views/InspectorView';
+import { InspectorView, type InspectTarget } from './views/InspectorView';
 import { MatrixView } from './views/MatrixView';
-import { PluginsView } from './views/PluginsView';
 import { QuarantineView } from './views/QuarantineView';
 import { WorkspacesView } from './views/WorkspacesView';
 
-function parseRoute(): { slug: string | null; anchor: string | null } {
+function parseRoute(): { target: InspectTarget | null; anchor: string | null } {
   const path = window.location.pathname;
   if (path.startsWith('/skills/')) {
     const slug = decodeURIComponent(path.slice('/skills/'.length));
-    if (slug) return { slug, anchor: null };
+    if (slug) return { target: { kind: 'vault', slug }, anchor: null };
   }
-  if (path === '/quarantine') return { slug: null, anchor: 'section-quarantine' };
-  if (path === '/workspaces') return { slug: null, anchor: 'section-workspaces' };
-  if (path === '/plugins') return { slug: null, anchor: 'section-plugins' };
-  return { slug: null, anchor: null };
+  if (path === '/quarantine') return { target: null, anchor: 'section-quarantine' };
+  if (path === '/workspaces') return { target: null, anchor: 'section-workspaces' };
+  return { target: null, anchor: null };
 }
 
 export const App: React.FC = () => {
   const initialRoute = parseRoute();
-  const [selectedSlug, setSelectedSlug] = useState<string | null>(initialRoute.slug);
+  const [inspectTarget, setInspectTarget] = useState<InspectTarget | null>(initialRoute.target);
   const [scope, setScope] = useState<'global' | 'project'>('global');
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
 
@@ -79,20 +78,16 @@ export const App: React.FC = () => {
           if (snap.refreshing) {
             scheduleCachePoll(sc, pid);
           } else if (snap.refresh_error) {
-            notify(`Background refresh warning: ${snap.refresh_error}`);
+            notify(`Background check warning: ${snap.refresh_error}`);
           }
         } catch {
-          // Keep showing current cache cleanly on transient poll errors
+          // Keep current cache visible across transient poll errors
         }
-      }, 450);
+      }, 300);
     },
     [stopPolling, applySnapshot, notify],
   );
 
-  /**
-   * Loads cached snapshot immediately from backend (which kicks off background refresh)
-   * without ever clearing existing on-screen cached state.
-   */
   const loadWorkbench = useCallback(
     async (triggerBackgroundRefresh = true) => {
       try {
@@ -108,7 +103,6 @@ export const App: React.FC = () => {
     [scope, selectedProjectId, applySnapshot, scheduleCachePoll, notify],
   );
 
-  // When switching scope, immediately swap to that scope's localStorage cache, then fetch/refresh
   useEffect(() => {
     stopPolling();
     const cached = loadCachedWorkbench(scope, selectedProjectId);
@@ -119,7 +113,6 @@ export const App: React.FC = () => {
     return () => stopPolling();
   }, [scope, selectedProjectId, loadWorkbench, stopPolling]);
 
-  // Smooth-scroll to initial anchor route if visited directly (e.g. /plugins)
   useEffect(() => {
     if (!initialRoute.anchor) return;
     const el = document.getElementById(initialRoute.anchor);
@@ -128,13 +121,25 @@ export const App: React.FC = () => {
     }
   }, [initialRoute.anchor]);
 
-  const openSkillInspector = useCallback((slug: string) => {
-    setSelectedSlug(slug);
-    window.history.pushState({}, '', `/skills/${encodeURIComponent(slug)}`);
-  }, []);
+  const openSkillInspector = useCallback((row: UnifiedSkillRow) => {
+    if (row.kind === 'vault') {
+      setInspectTarget({ kind: 'vault', slug: row.slug });
+      window.history.pushState({}, '', `/skills/${encodeURIComponent(row.slug)}`);
+    } else if (row.primaryPath) {
+      setInspectTarget({
+        kind: 'path',
+        path: row.primaryPath,
+        slug: row.slug,
+        originLabel: row.originLabel,
+        creator: row.creator,
+      });
+    } else {
+      notify(`No readable folder path for ${row.slug}`);
+    }
+  }, [notify]);
 
   const closeSkillInspector = useCallback(() => {
-    setSelectedSlug(null);
+    setInspectTarget(null);
     if (window.location.pathname.startsWith('/skills/')) {
       window.history.pushState({}, '', '/');
     }
@@ -143,24 +148,23 @@ export const App: React.FC = () => {
   useEffect(() => {
     const onPop = () => {
       const r = parseRoute();
-      setSelectedSlug(r.slug);
+      setInspectTarget(r.target);
     };
     window.addEventListener('popstate', onPop);
     return () => window.removeEventListener('popstate', onPop);
   }, []);
 
-  // Control top-layer <dialog> cleanly alongside light-dismiss fallback
   useEffect(() => {
     const dialog = inspectorDialogRef.current;
     if (!dialog) return;
-    if (selectedSlug) {
+    if (inspectTarget) {
       if (!dialog.open) {
         dialog.showModal();
       }
     } else if (dialog.open) {
       dialog.close();
     }
-  }, [selectedSlug]);
+  }, [inspectTarget]);
 
   useEffect(() => {
     const dialog = inspectorDialogRef.current;
@@ -183,12 +187,9 @@ export const App: React.FC = () => {
   }, [closeSkillInspector]);
 
   useEffect(() => {
-    document.title = selectedSlug ? `${selectedSlug} | Skilldeck` : 'Skilldeck';
-  }, [selectedSlug]);
+    document.title = inspectTarget ? `${inspectTarget.slug} | Skilldeck` : 'Skilldeck';
+  }, [inspectTarget]);
 
-  /**
-   * User-triggered Refresh: keeps displaying cached data while spawning background retrieval.
-   */
   const handleBackgroundRefresh = useCallback(async () => {
     try {
       const res = await api.refreshWorkbench(scope, selectedProjectId);
@@ -237,7 +238,7 @@ export const App: React.FC = () => {
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
       if ((e.target as HTMLElement | null)?.closest('.cm-editor')) return;
-      if (inspectorDialogRef.current?.open) return;
+      if (document.querySelector('dialog:modal')) return;
       if (e.key === 'r' && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
         handleBackgroundRefresh();
@@ -247,14 +248,12 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('keydown', onKey);
   }, [handleBackgroundRefresh]);
 
-  const localAdoptCount =
-    (workbench?.adopt_scan.ready.length ?? 0) + (workbench?.adopt_scan.conflicts.length ?? 0);
+  const totalSkillsCount = useMemo(() => normalizeWorkbenchRows(workbench).length, [workbench]);
 
   return (
     <AppShell
       health={workbench?.health ?? null}
-      localAdoptCount={localAdoptCount}
-      pluginsCount={workbench?.plugins.skills.length ?? 0}
+      totalSkillsCount={totalSkillsCount}
       projects={workbench?.projects ?? []}
       scope={scope}
       selectedProjectId={selectedProjectId}
@@ -275,25 +274,12 @@ export const App: React.FC = () => {
     >
       <div className="flex flex-col gap-8 pb-12">
         <MatrixView
-          matrix={workbench?.matrix ?? null}
-          adoptScan={workbench?.adopt_scan ?? null}
-          refreshing={workbench?.refreshing ?? false}
+          workbench={workbench}
           onRefresh={() => loadWorkbench(true)}
-          onOpenSkill={openSkillInspector}
+          onInspectSkill={openSkillInspector}
           onGoQuarantine={() => {
             document.getElementById('section-quarantine')?.scrollIntoView({ behavior: 'smooth' });
             document.getElementById('ingest-source')?.focus();
-          }}
-          onNotify={notify}
-        />
-
-        <PluginsView
-          plugins={workbench?.plugins ?? null}
-          refreshing={workbench?.refreshing ?? false}
-          onRefresh={handleBackgroundRefresh}
-          onStagedToQuarantine={async () => {
-            await loadWorkbench(true);
-            document.getElementById('section-quarantine')?.scrollIntoView({ behavior: 'smooth' });
           }}
           onNotify={notify}
         />
@@ -320,16 +306,16 @@ export const App: React.FC = () => {
         />
       </div>
 
-      {/* Light-Dismiss Top-Layer Skill Inspector Modal */}
+      {/* Light-Dismiss Top-Layer Skill Reader / Inspector Modal */}
       <dialog
         ref={inspectorDialogRef}
-        className="inspector-dialog p-5 overflow-auto"
+        className="inspector-dialog overflow-auto"
         {...({ closedby: 'any' } as Record<string, string>)}
-        aria-label={selectedSlug ? `Inspect skill ${selectedSlug}` : 'Skill inspector'}
+        aria-label={inspectTarget ? `Inspect skill ${inspectTarget.slug}` : 'Skill inspector'}
       >
-        {selectedSlug && (
+        {inspectTarget && (
           <InspectorView
-            slug={selectedSlug}
+            target={inspectTarget}
             onBack={() => inspectorDialogRef.current?.close()}
             onRefreshMatrix={() => loadWorkbench(true)}
             onNotify={notify}
