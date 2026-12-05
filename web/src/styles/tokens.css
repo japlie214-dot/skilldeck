@@ -183,21 +183,23 @@ dialog.inspector-dialog:modal {
 }
 
 .grp-colored-band {
+  background-color: var(--bg-subtle);
   border-left: 4px solid var(--group-color, var(--border-strong));
-  background-color: color-mix(in srgb, var(--group-color, var(--bg-subtle)) 16%, var(--bg-surface));
+  box-shadow: inset 0 -1px 0 color-mix(in srgb, var(--group-color, var(--border-hairline)) 55%, var(--border-hairline));
 }
 
 .grp-colored-row {
+  background-color: var(--bg-surface);
   border-left: 3px solid var(--group-color, transparent);
-  background-color: color-mix(in srgb, var(--group-color, transparent) 9%, var(--bg-surface));
+  box-shadow: inset 0 -1px 0 color-mix(in srgb, var(--group-color, transparent) 42%, var(--border-hairline));
 }
 
 .grp-colored-row:hover {
-  background-color: color-mix(in srgb, var(--group-color, transparent) 16%, var(--bg-subtle));
+  background-color: var(--bg-subtle);
 }
 
 .grp-colored-row[data-selected='true'] {
-  background-color: color-mix(in srgb, var(--group-color, transparent) 22%, var(--bg-raised));
+  background-color: var(--bg-raised);
 }
 
 /* Full RGB circle picker dot */
