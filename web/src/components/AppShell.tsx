@@ -1,20 +1,24 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
+  Check,
+  Copy,
   FolderGit2,
   Grid2x2,
+  Monitor,
   Moon,
+  Plug,
   RefreshCw,
   ShieldAlert,
   Sun,
-  Monitor,
-  Copy,
-  Check,
-  Download,
-  Plug,
 } from 'lucide-react';
+import { formatElapsedSince } from '../api/cache';
 import type { HealthResponse, ProjectSummary } from '../api/types';
 
-export type NavView = 'matrix' | 'quarantine' | 'workspaces' | 'plugins' | 'inspector';
+export type WorkbenchSectionId =
+  | 'section-matrix'
+  | 'section-plugins'
+  | 'section-quarantine'
+  | 'section-workspaces';
 
 type ColorSchemeMode = 'dark' | 'light' | 'dark light';
 
@@ -39,27 +43,27 @@ function applyScheme(mode: ColorSchemeMode) {
 }
 
 export const AppShell: React.FC<{
-  view: NavView;
-  onNavigate: (view: NavView) => void;
   health: HealthResponse | null;
-  pluginsCount: number | null;
+  localAdoptCount: number;
+  pluginsCount: number;
   projects: ProjectSummary[];
   scope: 'global' | 'project';
   selectedProjectId: string | null;
   onScopeChange: (scope: 'global' | 'project', projectId: string | null) => void;
   pendingCount: number;
   conflictCount: number;
+  cachedAt: string | null;
+  fromCache: boolean;
+  backgroundRefreshing: boolean;
   busyAction: string | null;
-  onReconcile: () => void;
+  onRefresh: () => void;
   onCheckUpdates: () => void;
   onSyncPending: () => void;
-  onOpenAdopt: () => void;
   statusMessage: string | null;
   children: React.ReactNode;
 }> = ({
-  view,
-  onNavigate,
   health,
+  localAdoptCount,
   pluginsCount,
   projects,
   scope,
@@ -67,20 +71,81 @@ export const AppShell: React.FC<{
   onScopeChange,
   pendingCount,
   conflictCount,
+  cachedAt,
+  fromCache,
+  backgroundRefreshing,
   busyAction,
-  onReconcile,
+  onRefresh,
   onCheckUpdates,
   onSyncPending,
-  onOpenAdopt,
   statusMessage,
   children,
 }) => {
   const [scheme, setScheme] = useState<ColorSchemeMode>(getStoredScheme);
   const [copiedHome, setCopiedHome] = useState(false);
+  const [activeSection, setActiveSection] = useState<WorkbenchSectionId>('section-matrix');
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  const mainRef = useRef<HTMLElement | null>(null);
+  const navRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     applyScheme(scheme);
   }, [scheme]);
+
+  // Refresh relative "Cached X ago" label cleanly every 15s
+  useEffect(() => {
+    const id = window.setInterval(() => setNowTick(Date.now()), 15_000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  // Scrollspy with native scroll-target-group + IntersectionObserver fallback
+  useEffect(() => {
+    const mainEl = mainRef.current;
+    const navEl = navRef.current;
+    if (!mainEl || !navEl) return;
+
+    const supportsNativeScrollTarget =
+      typeof CSS !== 'undefined' &&
+      typeof CSS.supports === 'function' &&
+      CSS.supports('scroll-target-group', 'auto');
+
+    if (supportsNativeScrollTarget) {
+      const syncAria = () => {
+        const current = navEl.querySelector<HTMLAnchorElement>('a:target-current');
+        if (!current) return;
+        const href = current.getAttribute('href')?.replace(/^#/, '') as
+          | WorkbenchSectionId
+          | undefined;
+        if (href) setActiveSection(href);
+      };
+      syncAria();
+      mainEl.addEventListener('scrollend', syncAria);
+      return () => mainEl.removeEventListener('scrollend', syncAria);
+    }
+
+    const sectionIds: WorkbenchSectionId[] = [
+      'section-matrix',
+      'section-plugins',
+      'section-quarantine',
+      'section-workspaces',
+    ];
+    const sections = sectionIds
+      .map((id) => document.getElementById(id))
+      .filter((el): el is HTMLElement => el !== null);
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) {
+            setActiveSection(entry.target.id as WorkbenchSectionId);
+          }
+        }
+      },
+      { root: mainEl, rootMargin: '-15% 0px -70% 0px', threshold: 0 },
+    );
+    sections.forEach((sec) => observer.observe(sec));
+    return () => observer.disconnect();
+  }, []);
 
   const cycleScheme = () => {
     setScheme((prev) => (prev === 'dark' ? 'light' : prev === 'light' ? 'dark light' : 'dark'));
@@ -94,12 +159,26 @@ export const AppShell: React.FC<{
     });
   };
 
-  const navItemClass = (active: boolean) =>
-    `w-full flex items-center justify-between gap-2 px-3 h-8 rounded-[6px] text-[13px] transition-colors duration-150 ${
+  const jumpToSection = (e: React.MouseEvent<HTMLAnchorElement>, id: WorkbenchSectionId) => {
+    e.preventDefault();
+    setActiveSection(id);
+    const el = document.getElementById(id);
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      el.focus({ preventScroll: true });
+    }
+  };
+
+  const navLinkClass = (id: WorkbenchSectionId) => {
+    const active = activeSection === id;
+    return `w-full flex items-center justify-between gap-2 px-3 h-8 rounded-[6px] text-[13px] no-underline transition-colors duration-150 border ${
       active
-        ? 'bg-[var(--bg-raised)] text-[var(--text-primary)] font-medium border border-[var(--border-hairline)]'
-        : 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] border border-transparent'
+        ? 'target-current bg-[var(--bg-raised)] text-[var(--text-primary)] font-medium border-[var(--border-hairline)]'
+        : 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] border-transparent'
     }`;
+  };
+
+  const cacheAgeLabel = formatElapsedSince(cachedAt, nowTick);
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
@@ -108,44 +187,91 @@ export const AppShell: React.FC<{
       </a>
 
       {/* Left Rail */}
-      <aside className="w-[220px] shrink-0 flex flex-col justify-between bg-[var(--bg-rail)] border-r border-[var(--border-hairline)] p-3">
+      <aside className="w-[228px] shrink-0 flex flex-col justify-between bg-[var(--bg-rail)] border-r border-[var(--border-hairline)] p-3">
         <div className="flex flex-col gap-5">
           <div className="flex items-center justify-between px-2 pt-1">
             <div className="flex items-center gap-2">
-              <span className="w-2.5 h-2.5 rounded-[2px] bg-[var(--accent-primary)] inline-block" aria-hidden="true" />
+              <span
+                className="w-2.5 h-2.5 rounded-[2px] bg-[var(--accent-primary)] inline-block"
+                aria-hidden="true"
+              />
               <span className="text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">
                 Skilldeck
               </span>
             </div>
             <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
-              v{health?.version ?? '0.2.0'}
+              v{health?.version ?? '0.3.0'}
             </span>
           </div>
 
-          <nav aria-label="Primary" className="flex flex-col gap-1">
-            <button type="button" onClick={() => onNavigate('matrix')} className={navItemClass(view === 'matrix' || view === 'inspector')}>
+          <nav
+            ref={navRef}
+            aria-label="Workbench sections"
+            className="workbench-scroll-nav flex flex-col gap-1"
+          >
+            <a
+              href="#section-matrix"
+              aria-current={activeSection === 'section-matrix' ? 'true' : 'false'}
+              onClick={(e) => jumpToSection(e, 'section-matrix')}
+              className={navLinkClass('section-matrix')}
+            >
               <span className="flex items-center gap-2.5">
                 <Grid2x2 size={16} strokeWidth={1.5} className="text-[var(--text-muted)]" aria-hidden="true" />
                 <span>Matrix</span>
               </span>
-              <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
-                {health?.skills_count ?? 0}
+              <span className="flex items-center gap-1 font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+                <span>{health?.skills_count ?? 0}</span>
+                {localAdoptCount > 0 && (
+                  <span
+                    className="px-1 rounded-[4px] bg-[var(--bg-subtle)] text-[var(--status-warn)]"
+                    title={`${localAdoptCount} unmanaged local skill(s) ready to adopt`}
+                  >
+                    +{localAdoptCount}
+                  </span>
+                )}
               </span>
-            </button>
+            </a>
 
-            <button type="button" onClick={() => onNavigate('quarantine')} className={navItemClass(view === 'quarantine')}>
+            <a
+              href="#section-plugins"
+              aria-current={activeSection === 'section-plugins' ? 'true' : 'false'}
+              onClick={(e) => jumpToSection(e, 'section-plugins')}
+              className={navLinkClass('section-plugins')}
+            >
+              <span className="flex items-center gap-2.5">
+                <Plug size={16} strokeWidth={1.5} className="text-[var(--text-muted)]" aria-hidden="true" />
+                <span>Plugins</span>
+              </span>
+              <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+                {pluginsCount}
+              </span>
+            </a>
+
+            <a
+              href="#section-quarantine"
+              aria-current={activeSection === 'section-quarantine' ? 'true' : 'false'}
+              onClick={(e) => jumpToSection(e, 'section-quarantine')}
+              className={navLinkClass('section-quarantine')}
+            >
               <span className="flex items-center gap-2.5">
                 <ShieldAlert size={16} strokeWidth={1.5} className="text-[var(--text-muted)]" aria-hidden="true" />
                 <span>Quarantine</span>
               </span>
-              {(health?.quarantine_count ?? 0) > 0 && (
+              {(health?.quarantine_count ?? 0) > 0 ? (
                 <span className="font-mono text-[11px] px-1.5 py-0.5 rounded-[4px] bg-[var(--bg-subtle)] text-[var(--status-warn)] tabular-nums">
                   {health?.quarantine_count}
                 </span>
+              ) : (
+                <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">0</span>
               )}
-            </button>
+            </a>
 
-            <button type="button" onClick={() => onNavigate('workspaces')} className={navItemClass(view === 'workspaces')}>
+            <a
+              href="#section-workspaces"
+              aria-current={activeSection === 'section-workspaces' ? 'true' : 'false'}
+              onClick={(e) => jumpToSection(e, 'section-workspaces')}
+              className={navLinkClass('section-workspaces')}
+            >
               <span className="flex items-center gap-2.5">
                 <FolderGit2 size={16} strokeWidth={1.5} className="text-[var(--text-muted)]" aria-hidden="true" />
                 <span>Workspaces</span>
@@ -153,26 +279,7 @@ export const AppShell: React.FC<{
               <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
                 {projects.length}
               </span>
-            </button>
-
-            <button type="button" onClick={() => onNavigate('plugins')} className={navItemClass(view === 'plugins')}>
-              <span className="flex items-center gap-2.5">
-                <Plug size={16} strokeWidth={1.5} className="text-[var(--text-muted)]" aria-hidden="true" />
-                <span>Plugins</span>
-              </span>
-              {pluginsCount !== null && (
-                <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
-                  {pluginsCount}
-                </span>
-              )}
-            </button>
-
-            <button type="button" onClick={onOpenAdopt} className={navItemClass(false)}>
-              <span className="flex items-center gap-2.5">
-                <Download size={16} strokeWidth={1.5} className="text-[var(--text-muted)]" aria-hidden="true" />
-                <span>Adopt local</span>
-              </span>
-            </button>
+            </a>
           </nav>
         </div>
 
@@ -194,29 +301,26 @@ export const AppShell: React.FC<{
             )}
           </button>
 
-          <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              onClick={cycleScheme}
-              className="flex-1 flex items-center justify-center gap-1.5 h-8 px-2 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] transition-colors duration-150"
-              aria-label={`Color theme: ${scheme}`}
-            >
-              {scheme === 'dark' ? (
-                <Moon size={14} strokeWidth={1.5} aria-hidden="true" />
-              ) : scheme === 'light' ? (
-                <Sun size={14} strokeWidth={1.5} aria-hidden="true" />
-              ) : (
-                <Monitor size={14} strokeWidth={1.5} aria-hidden="true" />
-              )}
-              <span>{scheme === 'dark light' ? 'System' : scheme === 'dark' ? 'Dark' : 'Light'}</span>
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={cycleScheme}
+            className="flex items-center justify-center gap-1.5 h-8 px-2 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] transition-colors duration-150"
+            aria-label={`Color theme: ${scheme}`}
+          >
+            {scheme === 'dark' ? (
+              <Moon size={14} strokeWidth={1.5} aria-hidden="true" />
+            ) : scheme === 'light' ? (
+              <Sun size={14} strokeWidth={1.5} aria-hidden="true" />
+            ) : (
+              <Monitor size={14} strokeWidth={1.5} aria-hidden="true" />
+            )}
+            <span>{scheme === 'dark light' ? 'System' : scheme === 'dark' ? 'Dark' : 'Light'}</span>
+          </button>
         </div>
       </aside>
 
       {/* Main Column */}
       <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
-        {/* Top Context Bar */}
         <header className="h-12 shrink-0 flex items-center justify-between gap-4 px-5 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)]">
           <div className="flex items-center gap-3 min-w-0">
             <label htmlFor="scope-select" className="text-[12px] text-[var(--text-muted)]">
@@ -243,6 +347,29 @@ export const AppShell: React.FC<{
               ))}
             </select>
 
+            <span
+              className="hidden sm:inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] font-mono text-[11px] text-[var(--text-muted)] tabular-nums shrink-0"
+              title={
+                cachedAt
+                  ? `Snapshot timestamp: ${cachedAt}${fromCache ? ' (served from cache)' : ''}`
+                  : 'Waiting for first background scan'
+              }
+            >
+              {backgroundRefreshing && (
+                <span
+                  className="w-1.5 h-1.5 rounded-full bg-[var(--status-warn)] animate-pulse"
+                  aria-hidden="true"
+                />
+              )}
+              <span>
+                {backgroundRefreshing
+                  ? cachedAt
+                    ? `Updating in background · cached ${cacheAgeLabel}`
+                    : 'Retrieving initial data in background…'
+                  : `Cached ${cacheAgeLabel}`}
+              </span>
+            </span>
+
             {statusMessage && (
               <span
                 role="status"
@@ -257,17 +384,18 @@ export const AppShell: React.FC<{
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={onReconcile}
+              onClick={onRefresh}
               disabled={busyAction !== null}
+              title="Keep displaying cached data while updating targets, drift, local skills, and plugins in the background"
               className="inline-flex items-center gap-1.5 h-8 px-3 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[13px] text-[var(--text-primary)] hover:bg-[var(--bg-raised)] disabled:opacity-50 transition-colors duration-150"
             >
               <RefreshCw
                 size={14}
                 strokeWidth={1.5}
-                className={busyAction === 'reconcile' ? 'animate-spin' : ''}
+                className={backgroundRefreshing ? 'animate-spin' : ''}
                 aria-hidden="true"
               />
-              <span>Reconcile</span>
+              <span>Refresh</span>
               <kbd className="keycap">r</kbd>
             </button>
 
@@ -298,7 +426,13 @@ export const AppShell: React.FC<{
           </div>
         </header>
 
-        <main id="main-content" tabIndex={-1} className="flex-1 overflow-auto p-5">
+        <main
+          id="main-content"
+          ref={mainRef}
+          tabIndex={0}
+          aria-label="Unified Skilldeck workbench"
+          className="flex-1 overflow-auto p-5 scroll-smooth"
+        >
           {children}
         </main>
       </div>

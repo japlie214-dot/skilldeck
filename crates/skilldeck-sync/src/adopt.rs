@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 
 use skilldeck_core::{
     AdaptersRegistry, GlobalConfig, ProjectionRecord, ResolvedTarget, Result, SkillError,
-    SkillRecord, SkillSlug, SlugWarning, VaultDb, VaultLayout, new_uuid_v7, now_rfc3339,
-    parse_skill_md,
+    SkillRecord, SkillSlug, SlugWarning, VaultDb, VaultLayout, expand_tilde, new_uuid_v7,
+    normalize_path_key, now_rfc3339, parse_skill_md,
 };
 
 use crate::diff::{DirectoryDiff, diff_skill_dirs};
@@ -74,16 +74,32 @@ pub fn scan_adoptable(
     let mut grouped: BTreeMap<String, Vec<DiscoveredInstance>> = BTreeMap::new();
     let mut skipped_invalid = Vec::new();
 
+    let mut seen_global_dirs: BTreeSet<(String, String)> = BTreeSet::new();
     for target in &resolved {
+        let mut dirs = Vec::new();
         if target.resolved_global_dir.is_dir() {
-            crawl_target_root(
-                &target.resolved_global_dir,
-                target,
-                "global",
-                None,
-                &mut grouped,
-                &mut skipped_invalid,
-            )?;
+            dirs.push(target.resolved_global_dir.clone());
+        }
+        if !target.def.user_overrode_global_dir {
+            for fb in &target.def.fallback_global_dirs {
+                let fb_path = expand_tilde(fb);
+                if fb_path.is_dir() {
+                    dirs.push(fb_path);
+                }
+            }
+        }
+        for dir in dirs {
+            let norm = normalize_path_key(&dir);
+            if seen_global_dirs.insert((target.def.id.clone(), norm)) {
+                crawl_target_root(
+                    &dir,
+                    target,
+                    "global",
+                    None,
+                    &mut grouped,
+                    &mut skipped_invalid,
+                )?;
+            }
         }
     }
 

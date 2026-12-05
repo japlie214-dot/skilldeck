@@ -1,6 +1,10 @@
 use axum::{
     Json, Router,
+    body::Body,
     extract::{Path, Query, State},
+    http::{Method, Request},
+    middleware::Next,
+    response::Response,
     routing::{delete, get, post, put},
 };
 use serde::{Deserialize, Serialize};
@@ -28,11 +32,15 @@ use skilldeck_sync::{
     sync_single_projection,
 };
 
-use crate::state::{ApiEnvelope, ApiError, AppState, ok_json, run_blocking};
+use crate::state::{
+    ApiEnvelope, ApiError, AppState, ok_json, run_blocking, workbench_cache_key,
+};
 
 pub fn api_router() -> Router<AppState> {
     Router::new()
         .route("/api/v1/health", get(get_health))
+        .route("/api/v1/workbench", get(get_workbench))
+        .route("/api/v1/workbench/refresh", post(post_workbench_refresh))
         .route("/api/v1/targets", get(get_targets))
         .route("/api/v1/matrix", get(get_matrix))
         .route("/api/v1/reconcile", post(post_reconcile))
@@ -76,39 +84,44 @@ pub fn api_router() -> Router<AppState> {
         .route("/api/v1/activity", get(list_activity))
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct HealthResponse {
-    version: &'static str,
+    version: String,
     home: String,
-    db_status: &'static str,
+    db_status: String,
     quarantine_count: usize,
     skills_count: usize,
     bound_port: u16,
 }
 
+fn build_health_data(
+    state: &AppState,
+    db: &skilldeck_core::VaultDb,
+) -> Result<HealthResponse, SkillError> {
+    Ok(HealthResponse {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        home: state.home.to_string_lossy().to_string(),
+        db_status: "ok".to_string(),
+        quarantine_count: db.quarantine_count()?,
+        skills_count: db.list_skills()?.len(),
+        bound_port: state.bound_port,
+    })
+}
+
 async fn get_health(
     State(state): State<AppState>,
 ) -> Result<Json<ApiEnvelope<HealthResponse>>, ApiError> {
-    let home = state.home.to_string_lossy().to_string();
-    let bound_port = state.bound_port;
-    let db_arc = state.db.clone();
-    let (q_count, s_count) = run_blocking(move || {
-        let db = db_arc.lock().expect("db mutex poisoned");
-        Ok((db.quarantine_count()?, db.list_skills()?.len()))
+    let st = state.clone();
+    let res = run_blocking(move || {
+        let db = st.db.lock().expect("db mutex poisoned");
+        build_health_data(&st, &db)
     })
     .await?;
 
-    Ok(ok_json(HealthResponse {
-        version: env!("CARGO_PKG_VERSION"),
-        home,
-        db_status: "ok",
-        quarantine_count: q_count,
-        skills_count: s_count,
-        bound_port,
-    }))
+    Ok(ok_json(res))
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct TargetInfo {
     #[serde(flatten)]
     resolved: ResolvedTarget,
@@ -159,14 +172,14 @@ struct MatrixQuery {
     project_id: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct MatrixSkillRow {
     skill: SkillRecord,
     projections: BTreeMap<String, ProjectionRecord>,
     overlap_warnings: Vec<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct MatrixResponse {
     scope: String,
     project_id: Option<String>,
@@ -177,6 +190,104 @@ struct MatrixResponse {
     trigger_overlaps: Vec<TriggerOverlap>,
 }
 
+fn build_matrix_data(
+    state: &AppState,
+    db: &skilldeck_core::VaultDb,
+    scope: String,
+    project_id: Option<String>,
+) -> Result<MatrixResponse, SkillError> {
+    let config = state.load_config()?;
+    let registry = state.load_registry()?;
+    let resolved = registry.resolve_all();
+    let skills = db.list_skills()?;
+    let projections = db.list_projections(Some(&scope), project_id.as_deref())?;
+
+    let mut by_skill: BTreeMap<String, BTreeMap<String, ProjectionRecord>> = BTreeMap::new();
+    let mut active_by_target: BTreeMap<String, Vec<(String, usize)>> = BTreeMap::new();
+    let mut pending_count = 0usize;
+    let mut conflict_count = 0usize;
+
+    for p in projections {
+        if matches!(p.drift_state.as_str(), "pending" | "missing" | "vault_ahead") {
+            pending_count += 1;
+        } else if matches!(p.drift_state.as_str(), "target_modified" | "conflict") {
+            conflict_count += 1;
+        }
+        if p.enabled
+            && let Some(sk) = skills.iter().find(|s| s.slug == p.skill_slug)
+        {
+            active_by_target
+                .entry(p.target_id.clone())
+                .or_default()
+                .push((sk.slug.clone(), sk.description_chars));
+        }
+        by_skill
+            .entry(p.skill_slug.clone())
+            .or_default()
+            .insert(p.target_id.clone(), p);
+    }
+
+    let budgets =
+        compute_target_budgets(&resolved, &active_by_target, config.budgets.warn_total_index_chars);
+    let targets: Vec<TargetInfo> = resolved
+        .iter()
+        .cloned()
+        .zip(budgets)
+        .map(|(resolved, budget)| TargetInfo { resolved, budget })
+        .collect();
+
+    let mut overlap_inputs = Vec::new();
+    let mut rows = Vec::new();
+    for skill in skills {
+        let proj_map = by_skill.remove(&skill.slug).unwrap_or_default();
+        let active_targets: Vec<String> = proj_map
+            .values()
+            .filter(|p| p.enabled)
+            .map(|p| p.target_id.clone())
+            .collect();
+        let active_set: BTreeSet<&str> = active_targets.iter().map(String::as_str).collect();
+        let mut overlap_warnings = Vec::new();
+        for t in &resolved {
+            if !t.detected {
+                continue;
+            }
+            let mut readers = Vec::new();
+            if active_set.contains(t.def.id.as_str()) {
+                readers.push(t.def.id.as_str());
+            }
+            for also in &t.def.also_reads_targets {
+                if active_set.contains(also.as_str()) {
+                    readers.push(also.as_str());
+                }
+            }
+            if readers.len() >= 2 {
+                overlap_warnings.push(format!(
+                    "{} reads both {}",
+                    t.def.label,
+                    readers.join(" & ")
+                ));
+            }
+        }
+        overlap_inputs.push((skill.slug.clone(), skill.description.clone(), active_targets));
+        rows.push(MatrixSkillRow {
+            skill,
+            projections: proj_map,
+            overlap_warnings,
+        });
+    }
+
+    let trigger_overlaps = detect_trigger_overlaps(&overlap_inputs, 0.45);
+    Ok(MatrixResponse {
+        scope,
+        project_id,
+        targets,
+        rows,
+        pending_count,
+        conflict_count,
+        trigger_overlaps,
+    })
+}
+
 async fn get_matrix(
     State(state): State<AppState>,
     Query(q): Query<MatrixQuery>,
@@ -185,97 +296,8 @@ async fn get_matrix(
     let project_id = q.project_id;
     let st = state.clone();
     let res = run_blocking(move || {
-        let config = st.load_config()?;
-        let registry = st.load_registry()?;
-        let resolved = registry.resolve_all();
         let db = st.db.lock().expect("db mutex");
-        let skills = db.list_skills()?;
-        let projections = db.list_projections(Some(&scope), project_id.as_deref())?;
-
-        let mut by_skill: BTreeMap<String, BTreeMap<String, ProjectionRecord>> = BTreeMap::new();
-        let mut active_by_target: BTreeMap<String, Vec<(String, usize)>> = BTreeMap::new();
-        let mut pending_count = 0usize;
-        let mut conflict_count = 0usize;
-
-        for p in projections {
-            if matches!(p.drift_state.as_str(), "pending" | "missing" | "vault_ahead") {
-                pending_count += 1;
-            } else if matches!(p.drift_state.as_str(), "target_modified" | "conflict") {
-                conflict_count += 1;
-            }
-            if p.enabled
-                && let Some(sk) = skills.iter().find(|s| s.slug == p.skill_slug)
-            {
-                active_by_target
-                    .entry(p.target_id.clone())
-                    .or_default()
-                    .push((sk.slug.clone(), sk.description_chars));
-            }
-            by_skill
-                .entry(p.skill_slug.clone())
-                .or_default()
-                .insert(p.target_id.clone(), p);
-        }
-
-        let budgets =
-            compute_target_budgets(&resolved, &active_by_target, config.budgets.warn_total_index_chars);
-        let targets: Vec<TargetInfo> = resolved
-            .iter()
-            .cloned()
-            .zip(budgets)
-            .map(|(resolved, budget)| TargetInfo { resolved, budget })
-            .collect();
-
-        let mut overlap_inputs = Vec::new();
-        let mut rows = Vec::new();
-        for skill in skills {
-            let proj_map = by_skill.remove(&skill.slug).unwrap_or_default();
-            let active_targets: Vec<String> = proj_map
-                .values()
-                .filter(|p| p.enabled)
-                .map(|p| p.target_id.clone())
-                .collect();
-            let active_set: BTreeSet<&str> = active_targets.iter().map(String::as_str).collect();
-            let mut overlap_warnings = Vec::new();
-            for t in &resolved {
-                if !t.detected {
-                    continue;
-                }
-                let mut readers = Vec::new();
-                if active_set.contains(t.def.id.as_str()) {
-                    readers.push(t.def.id.as_str());
-                }
-                for also in &t.def.also_reads_targets {
-                    if active_set.contains(also.as_str()) {
-                        readers.push(also.as_str());
-                    }
-                }
-                if readers.len() >= 2 {
-                    overlap_warnings.push(format!(
-                        "{} reads both {}",
-                        t.def.label,
-                        readers.join(" & ")
-                    ));
-                }
-            }
-            overlap_inputs.push((skill.slug.clone(), skill.description.clone(), active_targets));
-            rows.push(MatrixSkillRow {
-                skill,
-                projections: proj_map,
-                overlap_warnings,
-            });
-        }
-
-        let trigger_overlaps = detect_trigger_overlaps(&overlap_inputs, 0.45);
-        Ok(MatrixResponse {
-            scope,
-            project_id,
-            targets,
-            rows,
-            pending_count,
-            conflict_count,
-            trigger_overlaps,
-        })
+        build_matrix_data(&st, &db, scope, project_id)
     })
     .await?;
 
@@ -860,6 +882,360 @@ async fn list_quarantine(
     Ok(ok_json(items))
 }
 
+// === Unified Workbench Snapshot & Stale-While-Revalidate Cache ===
+
+#[derive(Deserialize)]
+struct WorkbenchQuery {
+    scope: Option<String>,
+    project_id: Option<String>,
+    cache_only: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct WorkbenchRefreshReq {
+    scope: Option<String>,
+    project_id: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct WorkbenchPayload {
+    scope: String,
+    project_id: Option<String>,
+    cached_at: Option<String>,
+    health: HealthResponse,
+    matrix: MatrixResponse,
+    adopt_scan: AdoptScanResult,
+    plugins: PluginDiscoveryResult,
+    quarantine: Vec<skilldeck_core::QuarantineItemRecord>,
+    projects: Vec<ProjectSummary>,
+    profiles: Vec<ProfileRecord>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WorkbenchResponse {
+    #[serde(flatten)]
+    payload: WorkbenchPayload,
+    from_cache: bool,
+    refreshing: bool,
+    refresh_error: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WorkbenchRefreshResponse {
+    refreshing: bool,
+    started: bool,
+    cached_at: Option<String>,
+}
+
+fn empty_adopt_scan() -> AdoptScanResult {
+    AdoptScanResult {
+        ready: Vec::new(),
+        conflicts: Vec::new(),
+        skipped_invalid: Vec::new(),
+    }
+}
+
+fn empty_plugin_discovery() -> PluginDiscoveryResult {
+    PluginDiscoveryResult {
+        skills: Vec::new(),
+        plugin_count: 0,
+        enabled_skill_count: 0,
+        total_description_chars: 0,
+        scanned_sources: Vec::new(),
+        warnings: Vec::new(),
+    }
+}
+
+fn validate_workbench_scope(
+    scope: Option<String>,
+    project_id: Option<String>,
+) -> Result<(String, Option<String>), ApiError> {
+    let sc = scope.unwrap_or_else(|| "global".into());
+    match sc.as_str() {
+        "global" => Ok((sc, None)),
+        "project" => {
+            let pid = project_id
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty())
+                .ok_or_else(|| {
+                    ApiError(SkillError::InvalidArgs(
+                        "project_id is required when scope is 'project'".into(),
+                    ))
+                })?;
+            Ok((sc, Some(pid)))
+        }
+        other => Err(ApiError(SkillError::InvalidArgs(format!(
+            "Invalid workbench scope '{}': expected 'global' or 'project'",
+            other
+        )))),
+    }
+}
+
+fn build_fast_workbench_payload(
+    state: &AppState,
+    db: &skilldeck_core::VaultDb,
+    scope: &str,
+    project_id: Option<String>,
+    existing: Option<WorkbenchPayload>,
+) -> Result<WorkbenchPayload, SkillError> {
+    let health = build_health_data(state, db)?;
+    let matrix = build_matrix_data(state, db, scope.to_string(), project_id.clone())?;
+    let quarantine = db.list_quarantine_items()?;
+    let projects = build_projects_data(db)?;
+    let profiles = db.list_profiles()?;
+
+    let vaulted_slugs: BTreeSet<&str> = matrix.rows.iter().map(|r| r.skill.slug.as_str()).collect();
+    let (adopt_scan, plugins, cached_at) = if let Some(prev) = existing {
+        let mut filtered_adopt = prev.adopt_scan;
+        filtered_adopt
+            .ready
+            .retain(|g| !vaulted_slugs.contains(g.slug.as_str()));
+        filtered_adopt
+            .conflicts
+            .retain(|g| !vaulted_slugs.contains(g.slug.as_str()));
+        (filtered_adopt, prev.plugins, prev.cached_at)
+    } else {
+        (empty_adopt_scan(), empty_plugin_discovery(), None)
+    };
+
+    Ok(WorkbenchPayload {
+        scope: scope.to_string(),
+        project_id,
+        cached_at,
+        health,
+        matrix,
+        adopt_scan,
+        plugins,
+        quarantine,
+        projects,
+        profiles,
+    })
+}
+
+fn build_full_workbench_payload(
+    state: &AppState,
+    db: &skilldeck_core::VaultDb,
+    scope: &str,
+    project_id: Option<String>,
+) -> Result<WorkbenchPayload, SkillError> {
+    let registry = state.load_registry()?;
+    let _ = reconcile_all(db, &state.layout, &registry, Some(scope), project_id.as_deref())?;
+    let health = build_health_data(state, db)?;
+    let matrix = build_matrix_data(state, db, scope.to_string(), project_id.clone())?;
+    let adopt_scan = scan_adoptable(db, &registry, true)?;
+    let plugins = scan_plugin_skills(db, &state.layout)?;
+    let quarantine = db.list_quarantine_items()?;
+    let projects = build_projects_data(db)?;
+    let profiles = db.list_profiles()?;
+
+    Ok(WorkbenchPayload {
+        scope: scope.to_string(),
+        project_id,
+        cached_at: Some(now_rfc3339()),
+        health,
+        matrix,
+        adopt_scan,
+        plugins,
+        quarantine,
+        projects,
+        profiles,
+    })
+}
+
+fn spawn_workbench_refresh(
+    state: AppState,
+    scope: String,
+    project_id: Option<String>,
+) -> (bool, Option<String>) {
+    let key = workbench_cache_key(&scope, project_id.as_deref());
+    let cached_at = {
+        let mut cache = state.workbench_cache.lock().expect("workbench cache mutex");
+        let entry = cache.entries.entry(key.clone()).or_default();
+        if entry.refreshing {
+            return (false, entry.cached_at.clone());
+        }
+        entry.refreshing = true;
+        entry.last_error = None;
+        entry.cached_at.clone()
+    };
+
+    tokio::spawn(async move {
+        let _sync_guard = state.sync_lock.lock().await;
+        let st = state.clone();
+        let sc = scope.clone();
+        let pid = project_id.clone();
+        let cache_key = key.clone();
+
+        let res = tokio::task::spawn_blocking(move || -> Result<(String, Option<String>), SkillError> {
+            let db = st.db.lock().expect("db mutex");
+            let payload = build_full_workbench_payload(&st, &db, &sc, pid)?;
+            let updated_at = payload.cached_at.clone().unwrap_or_else(now_rfc3339);
+            let json = serde_json::to_string(&payload)
+                .map_err(|e| SkillError::Serialization(e.to_string()))?;
+            db.set_workbench_cache(&cache_key, &json, &updated_at)?;
+            Ok((json, Some(updated_at)))
+        })
+        .await;
+
+        let mut cache = state.workbench_cache.lock().expect("workbench cache mutex");
+        let entry = cache.entries.entry(key).or_default();
+        entry.refreshing = false;
+        match res {
+            Ok(Ok((json, updated_at))) => {
+                entry.snapshot_json = Some(json);
+                entry.cached_at = updated_at;
+                entry.db_dirty = false;
+                entry.last_error = None;
+            }
+            Ok(Err(err)) => {
+                entry.last_error = Some(err.to_string());
+            }
+            Err(join_err) => {
+                entry.last_error = Some(join_err.to_string());
+            }
+        }
+    });
+
+    (true, cached_at)
+}
+
+pub async fn workbench_dirty_middleware(
+    State(state): State<AppState>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let res = next.run(req).await;
+
+    let is_mutation = matches!(method, Method::POST | Method::PUT | Method::DELETE)
+        && path.starts_with("/api/v1/")
+        && path != "/api/v1/workbench/refresh"
+        && path != "/api/v1/adopt/scan";
+
+    if is_mutation
+        && res.status().is_success()
+        && let Ok(mut cache) = state.workbench_cache.lock()
+    {
+        for entry in cache.entries.values_mut() {
+            entry.db_dirty = true;
+        }
+    }
+
+    res
+}
+
+async fn get_workbench(
+    State(state): State<AppState>,
+    Query(q): Query<WorkbenchQuery>,
+) -> Result<Json<ApiEnvelope<WorkbenchResponse>>, ApiError> {
+    let (scope, project_id) = validate_workbench_scope(q.scope, q.project_id)?;
+    let cache_only = matches!(
+        q.cache_only.as_deref(),
+        Some(v) if v.eq_ignore_ascii_case("true") || v == "1"
+    );
+    let key = workbench_cache_key(&scope, project_id.as_deref());
+
+    let (mem_json, db_dirty) = {
+        let cache = state.workbench_cache.lock().expect("workbench cache mutex");
+        if let Some(entry) = cache.entries.get(&key) {
+            (entry.snapshot_json.clone(), entry.db_dirty)
+        } else {
+            (None, false)
+        }
+    };
+
+    let mut parsed_cached: Option<WorkbenchPayload> = None;
+    let mut from_cache = false;
+
+    if let Some(raw) = mem_json
+        && let Ok(p) = serde_json::from_str::<WorkbenchPayload>(&raw)
+    {
+        from_cache = p.cached_at.is_some();
+        parsed_cached = Some(p);
+    }
+
+    if parsed_cached.is_none() {
+        let st = state.clone();
+        let k = key.clone();
+        if let Some((raw, updated_at)) = run_blocking(move || {
+            let db = st.db.lock().expect("db mutex");
+            db.get_workbench_cache(&k)
+        })
+        .await?
+            && let Ok(p) = serde_json::from_str::<WorkbenchPayload>(&raw)
+        {
+            from_cache = p.cached_at.is_some();
+            parsed_cached = Some(p);
+            let mut cache = state.workbench_cache.lock().expect("workbench cache mutex");
+            let entry = cache.entries.entry(key.clone()).or_default();
+            entry.snapshot_json = Some(raw);
+            entry.cached_at = Some(updated_at);
+        }
+    }
+
+    let payload = match parsed_cached {
+        Some(cached) if !db_dirty => cached,
+        existing => {
+            let st = state.clone();
+            let sc = scope.clone();
+            let pid = project_id.clone();
+            let k = key.clone();
+            let had_scan_cache = existing.as_ref().is_some_and(|e| e.cached_at.is_some());
+            let rebuilt = run_blocking(move || {
+                let db = st.db.lock().expect("db mutex");
+                let payload = build_fast_workbench_payload(&st, &db, &sc, pid, existing)?;
+                let json = serde_json::to_string(&payload)
+                    .map_err(|e| SkillError::Serialization(e.to_string()))?;
+                if let Some(ts) = payload.cached_at.as_deref() {
+                    db.set_workbench_cache(&k, &json, ts)?;
+                }
+                Ok((payload, json))
+            })
+            .await?;
+            let mut cache = state.workbench_cache.lock().expect("workbench cache mutex");
+            let entry = cache.entries.entry(key.clone()).or_default();
+            entry.snapshot_json = Some(rebuilt.1);
+            entry.db_dirty = false;
+            from_cache = had_scan_cache;
+            rebuilt.0
+        }
+    };
+
+    if !cache_only {
+        spawn_workbench_refresh(state.clone(), scope, project_id);
+    }
+
+    let (refreshing, refresh_error) = {
+        let cache = state.workbench_cache.lock().expect("workbench cache mutex");
+        cache
+            .entries
+            .get(&key)
+            .map(|e| (e.refreshing, e.last_error.clone()))
+            .unwrap_or((false, None))
+    };
+
+    Ok(ok_json(WorkbenchResponse {
+        payload,
+        from_cache,
+        refreshing,
+        refresh_error,
+    }))
+}
+
+async fn post_workbench_refresh(
+    State(state): State<AppState>,
+    Json(req): Json<WorkbenchRefreshReq>,
+) -> Result<Json<ApiEnvelope<WorkbenchRefreshResponse>>, ApiError> {
+    let (scope, project_id) = validate_workbench_scope(req.scope, req.project_id)?;
+    let (started, cached_at) = spawn_workbench_refresh(state, scope, project_id);
+    Ok(ok_json(WorkbenchRefreshResponse {
+        refreshing: true,
+        started,
+        cached_at,
+    }))
+}
+
 async fn post_quarantine_ingest(
     State(state): State<AppState>,
     Json(req): Json<IngestRequest>,
@@ -1038,7 +1414,7 @@ async fn post_adopt_apply(
     Ok(ok_json(res))
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct ProjectSummary {
     #[serde(flatten)]
     project: ProjectRecord,
@@ -1047,29 +1423,35 @@ struct ProjectSummary {
     is_worktree: bool,
 }
 
+fn build_projects_data(
+    db: &skilldeck_core::VaultDb,
+) -> Result<Vec<ProjectSummary>, SkillError> {
+    let projects = db.list_projects()?;
+    let mut out = Vec::new();
+    for project in projects {
+        let projs = db.list_projections(Some("project"), Some(&project.id))?;
+        let committed_count = projs.iter().filter(|p| p.enabled && !p.git_exclude).count();
+        let git_excluded_count = projs.iter().filter(|p| p.enabled && p.git_exclude).count();
+        let is_worktree = std::path::Path::new(&project.display_path)
+            .join(".git")
+            .is_file();
+        out.push(ProjectSummary {
+            project,
+            committed_count,
+            git_excluded_count,
+            is_worktree,
+        });
+    }
+    Ok(out)
+}
+
 async fn list_projects(
     State(state): State<AppState>,
 ) -> Result<Json<ApiEnvelope<Vec<ProjectSummary>>>, ApiError> {
     let db_arc = state.db.clone();
     let list = run_blocking(move || {
         let db = db_arc.lock().expect("db mutex");
-        let projects = db.list_projects()?;
-        let mut out = Vec::new();
-        for project in projects {
-            let projs = db.list_projections(Some("project"), Some(&project.id))?;
-            let committed_count = projs.iter().filter(|p| p.enabled && !p.git_exclude).count();
-            let git_excluded_count = projs.iter().filter(|p| p.enabled && p.git_exclude).count();
-            let is_worktree = std::path::Path::new(&project.display_path)
-                .join(".git")
-                .is_file();
-            out.push(ProjectSummary {
-                project,
-                committed_count,
-                git_excluded_count,
-                is_worktree,
-            });
-        }
-        Ok(out)
+        build_projects_data(&db)
     })
     .await?;
     Ok(ok_json(list))

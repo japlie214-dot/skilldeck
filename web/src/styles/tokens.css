@@ -146,3 +146,23 @@ dialog::backdrop {
   inset: auto;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
 }
+
+/* Single-page Scrollspy Navigation per Modern Web Guidance */
+.workbench-scroll-nav {
+  scroll-target-group: auto;
+}
+
+.workbench-scroll-nav a:is(:target-current, .target-current) {
+  background-color: var(--bg-raised);
+  color: var(--text-primary);
+  font-weight: 500;
+  border-color: var(--border-hairline);
+}
+
+/* Light-dismiss wide inspector dialog */
+dialog.inspector-dialog:modal {
+  padding: 20px;
+  max-width: min(1320px, calc(100vw - 40px));
+  width: min(1320px, calc(100vw - 40px));
+  max-height: calc(100vh - 40px);
+}

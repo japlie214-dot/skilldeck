@@ -369,3 +369,25 @@ export interface PluginDiscoveryResult {
   scanned_sources: string[];
   warnings: string[];
 }
+
+export interface WorkbenchSnapshot {
+  scope: 'global' | 'project';
+  project_id: string | null;
+  cached_at: string | null;
+  from_cache: boolean;
+  refreshing: boolean;
+  refresh_error: string | null;
+  health: HealthResponse;
+  matrix: MatrixResponse;
+  adopt_scan: AdoptScanResult;
+  plugins: PluginDiscoveryResult;
+  quarantine: QuarantineItemRecord[];
+  projects: ProjectSummary[];
+  profiles: ProfileRecord[];
+}
+
+export interface WorkbenchRefreshResponse {
+  refreshing: boolean;
+  started: boolean;
+  cached_at: string | null;
+}

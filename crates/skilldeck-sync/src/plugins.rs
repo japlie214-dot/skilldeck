@@ -46,6 +46,7 @@ pub struct PluginRoots {
     pub claude_desktop_dir: Option<PathBuf>,
     pub claude_code_dir: Option<PathBuf>,
     pub antigravity_plugin_dirs: Vec<PathBuf>,
+    pub antigravity_builtin_dirs: Vec<PathBuf>,
 }
 
 impl PluginRoots {
@@ -80,15 +81,19 @@ impl PluginRoots {
             .or_else(|| home.as_ref().map(|h| h.join(".claude")));
 
         let mut antigravity_plugin_dirs = Vec::new();
+        let mut antigravity_builtin_dirs = Vec::new();
         if let Some(h) = &home {
             antigravity_plugin_dirs.push(h.join(".gemini/config/plugins"));
             antigravity_plugin_dirs.push(h.join(".gemini/antigravity/plugins"));
+            antigravity_builtin_dirs.push(h.join(".gemini/antigravity-cli/builtin"));
+            antigravity_builtin_dirs.push(h.join(".gemini/antigravity/builtin"));
         }
 
         Self {
             claude_desktop_dir,
             claude_code_dir,
             antigravity_plugin_dirs,
+            antigravity_builtin_dirs,
         }
     }
 }
@@ -149,7 +154,7 @@ pub fn scan_plugin_skills_with_roots(
         );
     }
 
-    // 3. Antigravity (~/.gemini/config/plugins, ~/.gemini/antigravity/plugins)
+    // 3. Antigravity plugins (~/.gemini/config/plugins, ~/.gemini/antigravity/plugins)
     for ag_dir in &roots.antigravity_plugin_dirs {
         if ag_dir.is_dir() {
             scanned_sources.push(ag_dir.to_string_lossy().to_string());
@@ -160,6 +165,27 @@ pub fn scan_plugin_skills_with_roots(
                 &mut skills,
                 &mut seen_keys,
                 &mut seen_plugins,
+                &mut warnings,
+            );
+        }
+    }
+
+    // 4. Antigravity built-in bundled skills (~/.gemini/antigravity-cli/builtin/skills)
+    for builtin_dir in &roots.antigravity_builtin_dirs {
+        if builtin_dir.is_dir() {
+            scanned_sources.push(builtin_dir.to_string_lossy().to_string());
+            seen_plugins.insert(("antigravity".into(), "antigravity-builtin".into()));
+            collect_skills_from_plugin_root(
+                "antigravity",
+                "antigravity-builtin",
+                "antigravity-builtin",
+                None,
+                true,
+                builtin_dir,
+                &engine,
+                &vault_hashes,
+                &mut skills,
+                &mut seen_keys,
                 &mut warnings,
             );
         }
@@ -683,16 +709,26 @@ mod tests {
         )
         .unwrap();
 
+        // 4. Antigravity built-in skill fixture
+        let ag_builtin = tmp.path().join("DotGeminiBuiltin");
+        std::fs::create_dir_all(ag_builtin.join("skills/agy-customizations")).unwrap();
+        std::fs::write(
+            ag_builtin.join("skills/agy-customizations/SKILL.md"),
+            "---\nname: agy-customizations\ndescription: Customize agy\n---\n# Customizations\n",
+        )
+        .unwrap();
+
         let roots = PluginRoots {
             claude_desktop_dir: Some(cd_root),
             claude_code_dir: Some(cc_root),
             antigravity_plugin_dirs: vec![ag_plugins],
+            antigravity_builtin_dirs: vec![ag_builtin],
         };
 
         let result = scan_plugin_skills_with_roots(&db, &layout, &roots).unwrap();
-        assert_eq!(result.plugin_count, 3);
-        assert_eq!(result.skills.len(), 3);
-        assert_eq!(result.enabled_skill_count, 2); // llm-council + kanban (unslop disabled)
+        assert_eq!(result.plugin_count, 4);
+        assert_eq!(result.skills.len(), 4);
+        assert_eq!(result.enabled_skill_count, 3); // llm-council + kanban + agy-customizations (unslop disabled)
 
         let unslop = result.skills.iter().find(|s| s.skill_slug == "unslop").unwrap();
         assert_eq!(unslop.runtime, "claude-code");

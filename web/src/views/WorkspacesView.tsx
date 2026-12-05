@@ -1,29 +1,27 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Download, FolderGit2, Layers, Plus, Trash2, X } from 'lucide-react';
+import { FolderGit2, Layers, Plus, Trash2, X } from 'lucide-react';
 import { api } from '../api/client';
 import type {
-  AdoptScanResult,
   ApplyProfilePreview,
   ProfileRecord,
   ProjectSummary,
   SkillRecord,
   TargetInfo,
 } from '../api/types';
-import { DiffViewer } from '../components/DiffViewer';
 
 export const WorkspacesView: React.FC<{
   projects: ProjectSummary[];
+  profiles: ProfileRecord[];
   targets: TargetInfo[];
   skills: SkillRecord[];
-  autoScanAdopt: boolean;
   onRefreshAll: () => Promise<void>;
   onSelectProjectScope: (projectId: string) => void;
   onNotify: (msg: string) => void;
 }> = ({
   projects,
+  profiles,
   targets,
   skills,
-  autoScanAdopt,
   onRefreshAll,
   onSelectProjectScope,
   onNotify,
@@ -31,7 +29,6 @@ export const WorkspacesView: React.FC<{
   const [projectPath, setProjectPath] = useState('');
   const [addingProj, setAddingProj] = useState(false);
 
-  const [profiles, setProfiles] = useState<ProfileRecord[]>([]);
   const [profName, setProfName] = useState('');
   const [profDesc, setProfDesc] = useState('');
   const [profSlugs, setProfSlugs] = useState<string[]>([]);
@@ -41,39 +38,17 @@ export const WorkspacesView: React.FC<{
   const [applyPreview, setApplyPreview] = useState<ApplyProfilePreview | null>(null);
 
   const [lockJson, setLockJson] = useState<string | null>(null);
-  const [adoptScan, setAdoptScan] = useState<AdoptScanResult | null>(null);
-  const [scanningAdopt, setScanningAdopt] = useState(false);
-  const [conflictPicks, setConflictPicks] = useState<Record<string, string>>({});
 
-  const loadProfiles = async () => {
-    try {
-      setProfiles(await api.listProfiles());
-    } catch {
-      // ignore
-    }
-  };
-
-  const runAdoptScan = async () => {
-    setScanningAdopt(true);
-    try {
-      const res = await api.adoptScan(true);
-      setAdoptScan(res);
-      const picks: Record<string, string> = {};
-      for (const c of res.conflicts) {
-        if (c.instances[0]) picks[c.slug] = c.instances[0].path;
-      }
-      setConflictPicks(picks);
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Adopt scan failed');
-    } finally {
-      setScanningAdopt(false);
-    }
-  };
-
+  // Light-dismiss fallback for browsers lacking closedby="any"
   useEffect(() => {
-    loadProfiles();
-    if (autoScanAdopt) runAdoptScan();
-  }, [autoScanAdopt]);
+    const dialog = applyDialogRef.current;
+    if (!dialog || 'closedBy' in HTMLDialogElement.prototype) return;
+    const onClick = (e: MouseEvent) => {
+      if (e.target === dialog) dialog.close();
+    };
+    dialog.addEventListener('click', onClick);
+    return () => dialog.removeEventListener('click', onClick);
+  }, []);
 
   const handleAddProject = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -103,7 +78,7 @@ export const WorkspacesView: React.FC<{
       setProfName('');
       setProfDesc('');
       setProfSlugs([]);
-      await loadProfiles();
+      await onRefreshAll();
       onNotify('Saved profile');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Failed to save profile');
@@ -141,39 +116,20 @@ export const WorkspacesView: React.FC<{
     }
   };
 
-  const handleAdoptAllReady = async () => {
-    try {
-      const res = await api.adoptApply([], true);
-      await onRefreshAll();
-      await runAdoptScan();
-      onNotify(`Adopted ${res.adopted_slugs.length} skill(s)`);
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Adopt failed');
-    }
-  };
-
-  const handleResolveAdoptConflict = async (slug: string) => {
-    const chosen = conflictPicks[slug];
-    if (!chosen) return;
-    try {
-      await api.adoptApply([{ slug, chosen_path: chosen }], true);
-      await onRefreshAll();
-      await runAdoptScan();
-      onNotify(`Adopted canonical copy of ${slug}`);
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Conflict adoption failed');
-    }
-  };
-
   return (
-    <div className="flex flex-col gap-6 max-w-[1440px] animate-panel-enter">
+    <section
+      id="section-workspaces"
+      tabIndex={-1}
+      aria-labelledby="workspaces-heading"
+      className="flex flex-col gap-6 max-w-[1600px] pt-6 border-t border-[var(--border-hairline)]"
+    >
       {/* Section 1: Registered Projects */}
-      <section className="flex flex-col gap-3">
+      <div className="flex flex-col gap-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <h1 className="text-[18px] font-medium text-[var(--text-primary)] m-0 flex items-center gap-2">
+          <h2 id="workspaces-heading" className="text-[18px] font-medium text-[var(--text-primary)] m-0 flex items-center gap-2">
             <FolderGit2 size={18} strokeWidth={1.5} className="text-[var(--text-muted)]" aria-hidden="true" />
-            <span>Registered projects</span>
-          </h1>
+            <span>Workspaces & projects</span>
+          </h2>
           <form onSubmit={handleAddProject} className="flex items-center gap-2">
             <label htmlFor="register-project-path" className="visually-hidden">
               Local repository path
@@ -297,14 +253,14 @@ export const WorkspacesView: React.FC<{
             </pre>
           </div>
         )}
-      </section>
+      </div>
 
       {/* Section 2: Profiles */}
-      <section className="flex flex-col gap-3">
-        <h2 className="text-[18px] font-medium text-[var(--text-primary)] m-0 flex items-center gap-2">
-          <Layers size={18} strokeWidth={1.5} className="text-[var(--text-muted)]" aria-hidden="true" />
+      <div className="flex flex-col gap-3">
+        <h3 className="text-[16px] font-medium text-[var(--text-primary)] m-0 flex items-center gap-2">
+          <Layers size={16} strokeWidth={1.5} className="text-[var(--text-muted)]" aria-hidden="true" />
           <span>Skill profiles</span>
-        </h2>
+        </h3>
 
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
           <form
@@ -381,7 +337,7 @@ export const WorkspacesView: React.FC<{
                     type="button"
                     onClick={async () => {
                       await api.deleteProfile(prof.id);
-                      await loadProfiles();
+                      await onRefreshAll();
                     }}
                     aria-label={`Delete profile ${prof.name}`}
                     className="p-1 text-[var(--text-muted)] hover:text-[var(--status-danger)]"
@@ -393,111 +349,14 @@ export const WorkspacesView: React.FC<{
             ))}
           </div>
         </div>
-      </section>
-
-      {/* Section 3: Adopt Unmanaged Local Skills */}
-      <section className="flex flex-col gap-3">
-        <div className="flex items-center justify-between gap-3">
-          <h2 className="text-[18px] font-medium text-[var(--text-primary)] m-0 flex items-center gap-2">
-            <Download size={18} strokeWidth={1.5} className="text-[var(--text-muted)]" aria-hidden="true" />
-            <span>Adopt unmanaged local skills</span>
-          </h2>
-          <button
-            type="button"
-            disabled={scanningAdopt}
-            onClick={runAdoptScan}
-            className="h-8 px-3 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
-          >
-            {scanningAdopt ? 'Scanning targets...' : 'Scan local targets'}
-          </button>
-        </div>
-
-        {adoptScan && (
-          <div className="flex flex-col gap-4">
-            <div className="p-4 rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] flex flex-col gap-3">
-              <div className="flex items-center justify-between">
-                <span className="text-[13px] font-medium text-[var(--text-primary)]">
-                  Ready to adopt ({adoptScan.ready.length})
-                </span>
-                {adoptScan.ready.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={handleAdoptAllReady}
-                    className="h-7 px-3 rounded-[4px] bg-[var(--accent-primary)] text-[var(--accent-primary-text)] text-[12px] font-medium"
-                  >
-                    Adopt all
-                  </button>
-                )}
-              </div>
-              {adoptScan.ready.length === 0 ? (
-                <div className="text-[12px] text-[var(--text-muted)]">
-                  No new unique or byte-identical skills waiting to be adopted.
-                </div>
-              ) : (
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-                  {adoptScan.ready.map((r) => (
-                    <div
-                      key={r.slug}
-                      className="p-2.5 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[12px]"
-                    >
-                      <div className="font-mono text-[var(--text-primary)]">{r.slug}</div>
-                      <div className="font-mono text-[11px] text-[var(--text-muted)]">
-                        {r.instances.map((i) => i.target_id).join(', ')}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            {adoptScan.conflicts.length > 0 && (
-              <div className="p-4 rounded-[8px] border border-[var(--status-modified)] bg-[var(--bg-surface)] flex flex-col gap-3">
-                <div className="text-[13px] font-medium text-[var(--status-modified)]">
-                  Divergent conflicts ({adoptScan.conflicts.length}) — choose canonical copy
-                </div>
-                {adoptScan.conflicts.map((c) => (
-                  <div
-                    key={c.slug}
-                    className="p-3 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] flex flex-col gap-3"
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="font-mono text-[13px] text-[var(--text-primary)]">{c.slug}</span>
-                      <button
-                        type="button"
-                        onClick={() => handleResolveAdoptConflict(c.slug)}
-                        className="h-7 px-3 rounded-[4px] bg-[var(--accent-primary)] text-[var(--accent-primary-text)] text-[12px]"
-                      >
-                        Adopt selected copy
-                      </button>
-                    </div>
-                    <div className="flex flex-col gap-1">
-                      {c.instances.map((inst) => (
-                        <label key={inst.path} className="flex items-center gap-2 font-mono text-[11px]">
-                          <input
-                            type="radio"
-                            name={`conflict-${c.slug}`}
-                            checked={conflictPicks[c.slug] === inst.path}
-                            onChange={() =>
-                              setConflictPicks((prev) => ({ ...prev, [c.slug]: inst.path }))
-                            }
-                          />
-                          <span>
-                            {inst.target_id}: {inst.path} (~{inst.body_tokens_est} tok)
-                          </span>
-                        </label>
-                      ))}
-                    </div>
-                    {c.diffs[0] && <DiffViewer diff={c.diffs[0]} />}
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
-      </section>
+      </div>
 
       {/* Apply Profile Dry-Run Preview Modal */}
-      <dialog ref={applyDialogRef} aria-labelledby="apply-profile-title">
+      <dialog
+        ref={applyDialogRef}
+        {...({ closedby: 'any' } as Record<string, string>)}
+        aria-labelledby="apply-profile-title"
+      >
         <div className="w-[min(520px,92vw)] flex flex-col">
           <div className="flex items-center justify-between px-5 py-3.5 border-b border-[var(--border-hairline)]">
             <h1 id="apply-profile-title" className="text-[16px] font-medium m-0">
@@ -541,6 +400,6 @@ export const WorkspacesView: React.FC<{
           </div>
         </div>
       </dialog>
-    </div>
+    </section>
   );
 };

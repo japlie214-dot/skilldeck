@@ -12,12 +12,12 @@ import { SkillEditor } from '../components/SkillEditor';
 import { StatusPill, riskTone } from '../components/StatusPill';
 
 export const QuarantineView: React.FC<{
+  items: QuarantineItemRecord[];
   targets: TargetInfo[];
   onRefreshAll: () => Promise<void>;
   onNotify: (msg: string) => void;
-}> = ({ targets, onRefreshAll, onNotify }) => {
-  const [items, setItems] = useState<QuarantineItemRecord[]>([]);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+}> = ({ items, targets, onRefreshAll, onNotify }) => {
+  const [selectedId, setSelectedId] = useState<string | null>(() => items[0]?.id ?? null);
   const [detail, setDetail] = useState<QuarantineDetail | null>(null);
   const [activeFile, setActiveFile] = useState('SKILL.md');
   const [fileContent, setFileContent] = useState('');
@@ -32,24 +32,10 @@ export const QuarantineView: React.FC<{
   const [overrideSlug, setOverrideSlug] = useState('');
   const [approving, setApproving] = useState(false);
 
-  const loadQueue = async (preferId?: string) => {
-    try {
-      const list = await api.listQuarantine();
-      setItems(list);
-      const nextId = preferId ?? selectedId ?? list[0]?.id ?? null;
-      if (nextId && list.some((i) => i.id === nextId)) {
-        setSelectedId(nextId);
-      } else {
-        setSelectedId(list[0]?.id ?? null);
-      }
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Failed to load quarantine queue');
-    }
-  };
-
   useEffect(() => {
-    loadQueue();
-  }, []);
+    if (selectedId && items.some((i) => i.id === selectedId)) return;
+    setSelectedId(items[0]?.id ?? null);
+  }, [items, selectedId]);
 
   useEffect(() => {
     if (!selectedId) {
@@ -85,8 +71,9 @@ export const QuarantineView: React.FC<{
         setCandidates(outcome.candidates);
       } else {
         setSourceInput('');
+        const firstId = outcome.items[0]?.item.id;
+        if (firstId) setSelectedId(firstId);
         await onRefreshAll();
-        await loadQueue(outcome.items[0]?.item.id);
         onNotify(`Staged ${outcome.items.length} item(s) in quarantine`);
       }
     } catch (err) {
@@ -126,7 +113,6 @@ export const QuarantineView: React.FC<{
         confirm_high_risk: confirmHighRisk,
       });
       await onRefreshAll();
-      await loadQueue();
       onNotify(`Approved '${approved.slug}' into vault`);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Approval failed');
@@ -140,7 +126,6 @@ export const QuarantineView: React.FC<{
     try {
       await api.rejectQuarantine(detail.item.id);
       await onRefreshAll();
-      await loadQueue();
       onNotify('Rejected and purged quarantine item');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Reject failed');
@@ -157,7 +142,29 @@ export const QuarantineView: React.FC<{
   );
 
   return (
-    <div className="flex flex-col gap-4 max-w-[1600px] animate-panel-enter">
+    <section
+      id="section-quarantine"
+      tabIndex={-1}
+      aria-labelledby="quarantine-heading"
+      className="flex flex-col gap-4 max-w-[1600px] pt-6 border-t border-[var(--border-hairline)]"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-col gap-0.5">
+          <div className="flex items-center gap-2.5">
+            <ShieldAlert size={18} strokeWidth={1.5} className="text-[var(--text-muted)]" aria-hidden="true" />
+            <h2 id="quarantine-heading" className="text-[18px] font-medium tracking-tight text-[var(--text-primary)] m-0">
+              Quarantine & security preflight
+            </h2>
+            <span className="font-mono text-[11px] px-2 py-0.5 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-muted)] tabular-nums">
+              {items.length} queued
+            </span>
+          </div>
+          <p className="text-[12px] text-[var(--text-muted)] m-0">
+            Ingest skills from GitHub, local folders, plugins, or zip archives to scan scripts and Unicode bytes before promoting to your vault.
+          </p>
+        </div>
+      </div>
+
       {/* Top Ingest Bar */}
       <form
         onSubmit={(e) => handleIngest(e)}
@@ -212,56 +219,54 @@ export const QuarantineView: React.FC<{
         </div>
       )}
 
-      {/* Split Gate: 280px Queue + Workbench */}
+      {items.length === 0 ? (
+        <div className="p-4 rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[13px] text-[var(--text-muted)]">
+          Quarantine queue is empty. Paste a GitHub repo or local path above, or click <span className="font-mono text-[var(--text-primary)]">Stage copy</span> on any plugin above to inspect it before adding to your vault.
+        </div>
+      ) : (
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
         <div className="lg:col-span-3 border border-[var(--border-hairline)] rounded-[8px] bg-[var(--bg-surface)] overflow-hidden">
           <div className="px-3 py-2.5 border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] flex items-center justify-between">
-            <h1 className="text-[13px] font-medium text-[var(--text-primary)] m-0">
+            <h3 className="text-[13px] font-medium text-[var(--text-primary)] m-0">
               Review queue
-            </h1>
+            </h3>
             <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
               {items.length}
             </span>
           </div>
-          {items.length === 0 ? (
-            <div className="p-4 text-[13px] text-[var(--text-muted)]">
-              Quarantine is empty. Stage a GitHub repo, archive, or local skill above.
-            </div>
-          ) : (
-            <ul className="p-1.5 m-0 list-none flex flex-col gap-1">
-              {items.map((item) => {
-                const active = item.id === selectedId;
-                return (
-                  <li key={item.id}>
-                    <button
-                      type="button"
-                      onClick={() => setSelectedId(item.id)}
-                      className={`w-full p-2.5 rounded-[6px] text-left flex flex-col gap-1 border transition-colors duration-100 ${
-                        active
-                          ? 'bg-[var(--bg-raised)] border-[var(--border-strong)]'
-                          : 'bg-transparent border-transparent hover:bg-[var(--bg-subtle)]'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-mono text-[13px] font-medium text-[var(--text-primary)] truncate">
-                          {item.proposed_slug}
-                        </span>
-                        <span className="font-mono text-[10px] px-1.5 py-0.5 rounded-[4px] border border-[var(--border-hairline)] text-[var(--text-muted)]">
-                          {item.replaces_slug ? 'UPDATE' : 'NEW'}
-                        </span>
-                      </div>
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-mono text-[11px] text-[var(--text-muted)] truncate">
-                          {item.source_commit ? item.source_commit.slice(0, 7) : item.source_type}
-                        </span>
-                        <StatusPill label={item.risk_grade} tone={riskTone(item.risk_grade)} />
-                      </div>
-                    </button>
-                  </li>
-                );
-              })}
-            </ul>
-          )}
+          <ul className="p-1.5 m-0 list-none flex flex-col gap-1">
+            {items.map((item) => {
+              const active = item.id === selectedId;
+              return (
+                <li key={item.id}>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedId(item.id)}
+                    className={`w-full p-2.5 rounded-[6px] text-left flex flex-col gap-1 border transition-colors duration-100 ${
+                      active
+                        ? 'bg-[var(--bg-raised)] border-[var(--border-strong)]'
+                        : 'bg-transparent border-transparent hover:bg-[var(--bg-subtle)]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono text-[13px] font-medium text-[var(--text-primary)] truncate">
+                        {item.proposed_slug}
+                      </span>
+                      <span className="font-mono text-[10px] px-1.5 py-0.5 rounded-[4px] border border-[var(--border-hairline)] text-[var(--text-muted)]">
+                        {item.replaces_slug ? 'UPDATE' : 'NEW'}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono text-[11px] text-[var(--text-muted)] truncate">
+                        {item.source_commit ? item.source_commit.slice(0, 7) : item.source_type}
+                      </span>
+                      <StatusPill label={item.risk_grade} tone={riskTone(item.risk_grade)} />
+                    </div>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
         </div>
 
         <div className="lg:col-span-9 flex flex-col gap-4">
@@ -333,10 +338,10 @@ export const QuarantineView: React.FC<{
               {/* Security Gate Checklist */}
               <div className="p-4 rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] flex flex-col gap-3">
                 <div className="flex items-center justify-between">
-                  <h2 className="text-[14px] font-medium text-[var(--text-primary)] m-0 flex items-center gap-2">
+                  <h3 className="text-[14px] font-medium text-[var(--text-primary)] m-0 flex items-center gap-2">
                     <ShieldAlert size={15} strokeWidth={1.5} className="text-[var(--text-muted)]" aria-hidden="true" />
                     <span>Security preflight checklist</span>
-                  </h2>
+                  </h3>
                   <span className="font-mono text-[11px] text-[var(--text-muted)]">
                     {unsuppressedRemaining.length} unsuppressed
                   </span>
@@ -455,6 +460,7 @@ export const QuarantineView: React.FC<{
           )}
         </div>
       </div>
-    </div>
+      )}
+    </section>
   );
 };

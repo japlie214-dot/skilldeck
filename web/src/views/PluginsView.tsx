@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { Plug, RefreshCw, Search, Upload } from 'lucide-react';
 import { api } from '../api/client';
 import type { PluginDiscoveryResult, PluginSkillEntry } from '../api/types';
@@ -14,38 +14,21 @@ const RUNTIME_LABELS: Record<string, string> = {
 };
 
 export const PluginsView: React.FC<{
-  onLoadedCount: (count: number) => void;
-  onStagedToQuarantine: () => void;
+  plugins: PluginDiscoveryResult | null;
+  refreshing: boolean;
+  onRefresh: () => void;
+  onStagedToQuarantine: () => Promise<void> | void;
   onNotify: (msg: string) => void;
-}> = ({ onLoadedCount, onStagedToQuarantine, onNotify }) => {
-  const [data, setData] = useState<PluginDiscoveryResult | null>(null);
-  const [loading, setLoading] = useState(false);
+}> = ({ plugins, refreshing, onRefresh, onStagedToQuarantine, onNotify }) => {
   const [query, setQuery] = useState('');
   const [runtime, setRuntime] = useState<RuntimeFilter>('all');
   const [enabledOnly, setEnabledOnly] = useState(false);
   const [stagingDir, setStagingDir] = useState<string | null>(null);
 
-  const scan = async () => {
-    setLoading(true);
-    try {
-      const res = await api.plugins();
-      setData(res);
-      onLoadedCount(res.skills.length);
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Failed to scan plugin skills');
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  useEffect(() => {
-    scan();
-  }, []);
-
   const filtered: PluginSkillEntry[] = useMemo(() => {
-    if (!data) return [];
+    if (!plugins) return [];
     const q = query.trim().toLowerCase();
-    return data.skills.filter((s) => {
+    return plugins.skills.filter((s) => {
       if (runtime !== 'all' && s.runtime !== runtime) return false;
       if (enabledOnly && !s.enabled) return false;
       if (q) {
@@ -57,7 +40,7 @@ export const PluginsView: React.FC<{
       }
       return true;
     });
-  }, [data, query, runtime, enabledOnly]);
+  }, [plugins, query, runtime, enabledOnly]);
 
   const handleStage = async (entry: PluginSkillEntry) => {
     setStagingDir(entry.skill_dir);
@@ -67,7 +50,7 @@ export const PluginsView: React.FC<{
         source_type: 'local',
       });
       onNotify(`Staged '${entry.skill_slug}' from ${entry.plugin_name} into quarantine`);
-      onStagedToQuarantine();
+      await onStagedToQuarantine();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Failed to stage plugin skill');
     } finally {
@@ -83,15 +66,20 @@ export const PluginsView: React.FC<{
   ];
 
   return (
-    <div className="flex flex-col gap-4 max-w-[1600px] animate-panel-enter">
+    <section
+      id="section-plugins"
+      tabIndex={-1}
+      aria-labelledby="plugins-heading"
+      className="flex flex-col gap-4 max-w-[1600px] pt-6 border-t border-[var(--border-hairline)]"
+    >
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-col gap-0.5">
           <div className="flex items-center gap-2.5">
             <Plug size={18} strokeWidth={1.5} className="text-[var(--text-muted)]" aria-hidden="true" />
-            <h1 className="text-[20px] font-medium tracking-tight text-[var(--text-primary)] m-0">
+            <h2 id="plugins-heading" className="text-[18px] font-medium tracking-tight text-[var(--text-primary)] m-0">
               Plugin discovery
-            </h1>
+            </h2>
             <span className="font-mono text-[11px] px-2 py-0.5 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-muted)]">
               read-only
             </span>
@@ -123,11 +111,11 @@ export const PluginsView: React.FC<{
           </div>
           <button
             type="button"
-            disabled={loading}
-            onClick={scan}
-            className="inline-flex items-center gap-1.5 h-8 px-3 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[13px] text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
+            disabled={refreshing}
+            onClick={onRefresh}
+            className="inline-flex items-center gap-1.5 h-8 px-3 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[13px] text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-50"
           >
-            <RefreshCw size={14} strokeWidth={1.5} className={loading ? 'animate-spin' : ''} aria-hidden="true" />
+            <RefreshCw size={14} strokeWidth={1.5} className={refreshing ? 'animate-spin' : ''} aria-hidden="true" />
             <span>Rescan</span>
           </button>
         </div>
@@ -164,10 +152,10 @@ export const PluginsView: React.FC<{
           </label>
         </div>
 
-        {data && (
+        {plugins && (
           <div className="font-mono text-[12px] text-[var(--text-muted)] tabular-nums">
-            {filtered.length} shown · {data.plugin_count} plugins · {data.enabled_skill_count} enabled ·{' '}
-            {data.total_description_chars.toLocaleString()} catalog ch
+            {filtered.length} shown · {plugins.plugin_count} plugins · {plugins.enabled_skill_count} enabled ·{' '}
+            {plugins.total_description_chars.toLocaleString()} catalog ch
           </div>
         )}
       </div>
@@ -234,7 +222,7 @@ export const PluginsView: React.FC<{
             {filtered.length === 0 ? (
               <tr>
                 <td colSpan={7} className="py-10 px-4 text-center text-[13px] text-[var(--text-muted)]">
-                  {loading ? 'Scanning plugin folders...' : 'No plugin skills match the current filter.'}
+                  {refreshing ? 'Scanning plugin folders in background...' : 'No plugin skills match the current filter.'}
                 </td>
               </tr>
             ) : (
@@ -348,6 +336,6 @@ export const PluginsView: React.FC<{
           </tbody>
         </table>
       </div>
-    </div>
+    </section>
   );
 };

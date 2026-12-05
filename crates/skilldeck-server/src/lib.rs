@@ -12,15 +12,20 @@ use tower_http::trace::TraceLayer;
 use skilldeck_core::{GlobalConfig, Result, SkillError, VaultDb, VaultLayout};
 
 use crate::guard::localhost_guard;
-use crate::routes::api_router;
-use crate::state::AppState;
+use crate::routes::{api_router, workbench_dirty_middleware};
+use crate::state::{AppState, WorkbenchCacheStore};
 
 #[derive(RustEmbed)]
 #[folder = "../../web/dist"]
 pub struct WebAssets;
 
 pub fn build_router(state: AppState) -> Router {
-    let api = api_router().with_state(state.clone());
+    let api = api_router()
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            workbench_dirty_middleware,
+        ))
+        .with_state(state.clone());
 
     #[cfg(not(feature = "dev"))]
     let app = api.merge(axum_frontend::embed_router::<WebAssets>());
@@ -62,6 +67,7 @@ pub async fn serve(layout: VaultLayout, explicit_port: Option<u16>, no_open: boo
         layout,
         db: db_arc.clone(),
         sync_lock: Arc::new(tokio::sync::Mutex::new(())),
+        workbench_cache: Arc::new(Mutex::new(WorkbenchCacheStore::default())),
         bound_port,
     };
 
@@ -108,6 +114,7 @@ mod tests {
             layout,
             db: Arc::new(Mutex::new(db)),
             sync_lock: Arc::new(tokio::sync::Mutex::new(())),
+            workbench_cache: Arc::new(Mutex::new(WorkbenchCacheStore::default())),
             bound_port: port,
         };
         build_router(state)
@@ -293,6 +300,7 @@ mod tests {
             layout,
             db: Arc::new(Mutex::new(db)),
             sync_lock: Arc::new(tokio::sync::Mutex::new(())),
+            workbench_cache: Arc::new(Mutex::new(WorkbenchCacheStore::default())),
             bound_port: 3847,
         };
         let app = build_router(state);
@@ -339,5 +347,163 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(plugins_res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn workbench_cache_persists_and_validates_scope() {
+        let tmp = tempdir().unwrap();
+        let layout = VaultLayout::from_home(tmp.path().join("vault")).unwrap();
+        layout.ensure_dirs().unwrap();
+        let db_path = layout.vault_db();
+
+        // First server instance populates persistent workbench_cache via background refresh
+        {
+            let db = VaultDb::open(&db_path).unwrap();
+            let state = AppState {
+                home: layout.home.clone(),
+                layout: layout.clone(),
+                db: Arc::new(Mutex::new(db)),
+                sync_lock: Arc::new(tokio::sync::Mutex::new(())),
+                workbench_cache: Arc::new(Mutex::new(WorkbenchCacheStore::default())),
+                bound_port: 3847,
+            };
+            let app = build_router(state);
+
+            // Negative case: invalid scope -> 400
+            let bad_scope = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/workbench?scope=bogus")
+                        .header(header::HOST, "127.0.0.1:3847")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(bad_scope.status(), StatusCode::BAD_REQUEST);
+
+            // Negative case: project scope without project_id -> 400
+            let missing_proj = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/workbench?scope=project")
+                        .header(header::HOST, "127.0.0.1:3847")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(missing_proj.status(), StatusCode::BAD_REQUEST);
+
+            // Initial open returns immediately and kicks off background refresh
+            let first = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/workbench?scope=global")
+                        .header(header::HOST, "127.0.0.1:3847")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(first.status(), StatusCode::OK);
+
+            // Poll cache_only until background scan finishes (generous timeout for debug FS scan)
+            let mut completed = false;
+            for _ in 0..200 {
+                let res = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri("/api/v1/workbench?scope=global&cache_only=1")
+                            .header(header::HOST, "127.0.0.1:3847")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = res.status();
+                let bytes = axum::body::to_bytes(res.into_body(), 16 * 1024 * 1024)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    status,
+                    StatusCode::OK,
+                    "unexpected status {} with body {:?}",
+                    status,
+                    String::from_utf8_lossy(&bytes)
+                );
+                let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+                    panic!(
+                        "invalid json ({}) for status {} body={:?}",
+                        e,
+                        status,
+                        String::from_utf8_lossy(&bytes)
+                    )
+                });
+                assert!(
+                    v["data"]["refresh_error"].is_null(),
+                    "unexpected refresh_error: {}",
+                    v["data"]["refresh_error"]
+                );
+                if v["data"]["refreshing"] == false && v["data"]["cached_at"].is_string() {
+                    completed = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            assert!(completed, "background workbench refresh must finish cleanly");
+        }
+
+        // Simulate fresh server restart reading the SQLite cache
+        let db2 = VaultDb::open(&db_path).unwrap();
+        let state2 = AppState {
+            home: layout.home.clone(),
+            layout,
+            db: Arc::new(Mutex::new(db2)),
+            sync_lock: Arc::new(tokio::sync::Mutex::new(())),
+            workbench_cache: Arc::new(Mutex::new(WorkbenchCacheStore::default())),
+            bound_port: 3847,
+        };
+        let app2 = build_router(state2);
+
+        let warm = app2
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/workbench?scope=global&cache_only=1")
+                    .header(header::HOST, "127.0.0.1:3847")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(warm.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(warm.into_body(), 16 * 1024 * 1024)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["data"]["from_cache"], true);
+        assert!(v["data"]["cached_at"].is_string());
+
+        // Manual refresh trigger starts cleanly without blocking
+        let manual = app2
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/workbench/refresh")
+                    .header(header::HOST, "127.0.0.1:3847")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::ORIGIN, "http://127.0.0.1:3847")
+                    .header("x-skilldeck-client", "ui")
+                    .body(Body::from(r#"{"scope":"global"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(manual.status(), StatusCode::OK);
     }
 }

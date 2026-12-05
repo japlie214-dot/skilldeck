@@ -18,6 +18,8 @@ import type {
   SkillRecord,
   SyncSummary,
   TargetInfo,
+  WorkbenchRefreshResponse,
+  WorkbenchSnapshot,
 } from './types';
 
 export class ApiClientError extends Error {
@@ -175,4 +177,15 @@ export const api = {
 
   listActivity: () => request<ActivityRecord[]>('GET', '/api/v1/activity'),
   plugins: () => request<PluginDiscoveryResult>('GET', '/api/v1/plugins'),
+  workbench: (scope: 'global' | 'project', projectId?: string | null, cacheOnly = false) => {
+    const qs = new URLSearchParams({ scope });
+    if (scope === 'project' && projectId) qs.set('project_id', projectId);
+    if (cacheOnly) qs.set('cache_only', '1');
+    return request<WorkbenchSnapshot>('GET', `/api/v1/workbench?${qs.toString()}`);
+  },
+  refreshWorkbench: (scope: 'global' | 'project', projectId?: string | null) =>
+    request<WorkbenchRefreshResponse>('POST', '/api/v1/workbench/refresh', {
+      scope,
+      project_id: scope === 'project' ? projectId ?? null : null,
+    }),
 };

@@ -5,6 +5,7 @@ use axum::{
 };
 use serde::Serialize;
 use serde_json::json;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -12,12 +13,34 @@ use skilldeck_core::{
     AdaptersRegistry, GlobalConfig, SkillError, VaultDb, VaultLayout,
 };
 
+#[derive(Default, Clone)]
+pub struct WorkbenchCacheEntry {
+    pub snapshot_json: Option<String>,
+    pub cached_at: Option<String>,
+    pub db_dirty: bool,
+    pub refreshing: bool,
+    pub last_error: Option<String>,
+}
+
+#[derive(Default)]
+pub struct WorkbenchCacheStore {
+    pub entries: HashMap<String, WorkbenchCacheEntry>,
+}
+
+pub fn workbench_cache_key(scope: &str, project_id: Option<&str>) -> String {
+    match (scope, project_id) {
+        ("project", Some(pid)) if !pid.trim().is_empty() => format!("workbench:project:{}", pid.trim()),
+        _ => "workbench:global".to_string(),
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub home: PathBuf,
     pub layout: VaultLayout,
     pub db: Arc<Mutex<VaultDb>>,
     pub sync_lock: Arc<tokio::sync::Mutex<()>>,
+    pub workbench_cache: Arc<Mutex<WorkbenchCacheStore>>,
     pub bound_port: u16,
 }
 

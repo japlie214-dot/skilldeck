@@ -1,14 +1,16 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowUpRight,
+  Download,
   Plus,
   Search,
   Upload,
   X,
-  ArrowUpRight,
 } from 'lucide-react';
 import { api } from '../api/client';
 import type {
+  AdoptScanResult,
   DirectoryDiff,
   MatrixResponse,
   MatrixSkillRow,
@@ -24,16 +26,20 @@ type FilterChip = 'all' | 'drifted' | 'risks' | 'overlaps' | 'enabled';
 
 export const MatrixView: React.FC<{
   matrix: MatrixResponse | null;
+  adoptScan: AdoptScanResult | null;
+  refreshing: boolean;
   onRefresh: () => Promise<void>;
   onOpenSkill: (slug: string) => void;
   onGoQuarantine: () => void;
   onNotify: (msg: string) => void;
-}> = ({ matrix, onRefresh, onOpenSkill, onGoQuarantine, onNotify }) => {
+}> = ({ matrix, adoptScan, refreshing, onRefresh, onOpenSkill, onGoQuarantine, onNotify }) => {
   const [query, setQuery] = useState('');
   const [chip, setChip] = useState<FilterChip>('all');
   const [showAllTargets, setShowAllTargets] = useState(false);
   const [selectedRowIdx, setSelectedRowIdx] = useState<number>(0);
   const [togglingKey, setTogglingKey] = useState<string | null>(null);
+  const [adoptingSlug, setAdoptingSlug] = useState<string | null>(null);
+  const [conflictPicks, setConflictPicks] = useState<Record<string, string>>({});
 
   // Drift diff dialog state
   const driftDialogRef = useRef<HTMLDialogElement | null>(null);
@@ -51,6 +57,35 @@ export const MatrixView: React.FC<{
   const [createErr, setCreateErr] = useState<string | null>(null);
 
   const searchRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!adoptScan?.conflicts.length) return;
+    setConflictPicks((prev) => {
+      const next = { ...prev };
+      for (const c of adoptScan.conflicts) {
+        if (!next[c.slug] && c.instances[0]) {
+          next[c.slug] = c.instances[0].path;
+        }
+      }
+      return next;
+    });
+  }, [adoptScan]);
+
+  // Light-dismiss fallback for browsers lacking closedby="any"
+  useEffect(() => {
+    if ('closedBy' in HTMLDialogElement.prototype) return;
+    const dialogs = [driftDialogRef.current, newDialogRef.current].filter(
+      (d): d is HTMLDialogElement => d !== null,
+    );
+    const cleanups = dialogs.map((dialog) => {
+      const onClick = (e: MouseEvent) => {
+        if (e.target === dialog) dialog.close();
+      };
+      dialog.addEventListener('click', onClick);
+      return () => dialog.removeEventListener('click', onClick);
+    });
+    return () => cleanups.forEach((fn) => fn());
+  }, []);
 
   const visibleTargets: TargetInfo[] = useMemo(() => {
     if (!matrix) return [];
@@ -92,14 +127,27 @@ export const MatrixView: React.FC<{
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement | null)?.tagName;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
         if (e.key === 'Escape') {
-          (e.target as HTMLElement).blur();
+          target?.blur();
         }
         return;
       }
-      if (driftDialogRef.current?.open || newDialogRef.current?.open) return;
+      if (
+        target?.isContentEditable ||
+        target?.closest('.cm-editor, button, a, summary, [role="button"], [role="tab"]')
+      ) {
+        return;
+      }
+      if (
+        driftDialogRef.current?.open ||
+        newDialogRef.current?.open ||
+        document.querySelector('dialog:modal')
+      ) {
+        return;
+      }
 
       if (e.key === '/') {
         e.preventDefault();
@@ -235,6 +283,32 @@ export const MatrixView: React.FC<{
     }
   };
 
+  const handleAdoptOne = async (slug: string, chosenPath: string) => {
+    setAdoptingSlug(slug);
+    try {
+      await api.adoptApply([{ slug, chosen_path: chosenPath }], true);
+      await onRefresh();
+      onNotify(`Adopted '${slug}' into vault`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : `Failed to adopt ${slug}`);
+    } finally {
+      setAdoptingSlug(null);
+    }
+  };
+
+  const handleAdoptAllReady = async () => {
+    setAdoptingSlug('__all__');
+    try {
+      const res = await api.adoptApply([], true);
+      await onRefresh();
+      onNotify(`Adopted ${res.adopted_slugs.length} local skill(s) into vault`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Adopt all failed');
+    } finally {
+      setAdoptingSlug(null);
+    }
+  };
+
   const chips: Array<{ id: FilterChip; label: string }> = [
     { id: 'all', label: 'All' },
     { id: 'drifted', label: 'Drifted' },
@@ -243,16 +317,25 @@ export const MatrixView: React.FC<{
     { id: 'enabled', label: 'Enabled only' },
   ];
 
+  const readyLocal = adoptScan?.ready ?? [];
+  const conflictLocal = adoptScan?.conflicts ?? [];
+
   return (
-    <div className="flex flex-col gap-4 max-w-[1600px] animate-panel-enter">
+    <section
+      id="section-matrix"
+      tabIndex={-1}
+      aria-labelledby="matrix-heading"
+      className="flex flex-col gap-4 max-w-[1600px] animate-panel-enter"
+    >
       {/* Page Title & Filter Strip */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-3">
-          <h1 className="text-[20px] font-medium tracking-tight text-[var(--text-primary)]">
+          <h1 id="matrix-heading" className="text-[20px] font-medium tracking-tight text-[var(--text-primary)] m-0">
             Target × Skill matrix
           </h1>
           <span className="font-mono text-[12px] text-[var(--text-muted)] tabular-nums">
-            {filteredRows.length} skills · {visibleTargets.length} targets
+            {filteredRows.length} in vault · {readyLocal.length + conflictLocal.length} unmanaged local ·{' '}
+            {visibleTargets.length} targets
           </span>
         </div>
 
@@ -350,6 +433,139 @@ export const MatrixView: React.FC<{
         </div>
       )}
 
+      {/* Unmanaged Local Skills Found on Disk (Zero-Friction Adopt) */}
+      {(readyLocal.length > 0 || conflictLocal.length > 0) && (
+        <div className="rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] overflow-hidden">
+          <div className="px-3.5 py-2.5 border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Download size={15} strokeWidth={1.5} className="text-[var(--status-warn)]" aria-hidden="true" />
+              <span className="text-[13px] font-medium text-[var(--text-primary)]">
+                Detected local skills not yet in vault ({readyLocal.length + conflictLocal.length})
+              </span>
+              <span className="text-[12px] text-[var(--text-muted)]">
+                Found directly in your agent directories — adopt to manage and sync across harnesses.
+              </span>
+            </div>
+            {readyLocal.length > 0 && (
+              <button
+                type="button"
+                disabled={adoptingSlug !== null}
+                onClick={handleAdoptAllReady}
+                className="inline-flex items-center gap-1.5 h-7 px-3 rounded-[6px] bg-[var(--accent-primary)] text-[var(--accent-primary-text)] text-[12px] font-medium disabled:opacity-50"
+              >
+                <Download size={13} strokeWidth={1.5} aria-hidden="true" />
+                <span>
+                  {adoptingSlug === '__all__' ? 'Adopting...' : `Adopt all (${readyLocal.length})`}
+                </span>
+              </button>
+            )}
+          </div>
+
+          {readyLocal.length > 0 && (
+            <div className="divide-y divide-[var(--border-hairline)]">
+              {readyLocal.map((group) => {
+                const primary = group.instances[0];
+                return (
+                  <div
+                    key={group.slug}
+                    className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3 hover:bg-[var(--bg-subtle)]"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-mono text-[13px] font-medium text-[var(--text-primary)]">
+                          {group.slug}
+                        </span>
+                        {group.instances.map((inst) => (
+                          <span
+                            key={inst.path}
+                            className="font-mono text-[10px] px-1.5 py-0.5 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-secondary)]"
+                          >
+                            {inst.target_label}
+                          </span>
+                        ))}
+                        {primary && (
+                          <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+                            ~{primary.body_tokens_est} tok
+                          </span>
+                        )}
+                      </div>
+                      {primary?.description && (
+                        <p className="text-[12px] text-[var(--text-muted)] m-0 mt-0.5 truncate max-w-[900px]">
+                          {primary.description}
+                        </p>
+                      )}
+                      {primary?.path && (
+                        <div className="font-mono text-[10px] text-[var(--text-muted)] truncate mt-0.5">
+                          {primary.path}
+                        </div>
+                      )}
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={adoptingSlug !== null || !primary}
+                      onClick={() => primary && handleAdoptOne(group.slug, primary.path)}
+                      className="inline-flex items-center gap-1.5 h-7 px-3 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-raised)] disabled:opacity-50 shrink-0"
+                    >
+                      <Download size={12} strokeWidth={1.5} aria-hidden="true" />
+                      <span>{adoptingSlug === group.slug ? 'Adopting...' : 'Adopt into vault'}</span>
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {conflictLocal.length > 0 && (
+            <div className="p-3.5 border-t border-[var(--border-hairline)] flex flex-col gap-3 bg-[var(--bg-canvas)]">
+              <div className="text-[12px] font-medium text-[var(--status-modified)]">
+                Divergent copies across runtimes ({conflictLocal.length}) — pick canonical source:
+              </div>
+              {conflictLocal.map((c) => (
+                <div
+                  key={c.slug}
+                  className="p-3 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] flex flex-col gap-2"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono text-[13px] font-medium text-[var(--text-primary)]">
+                      {c.slug}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={adoptingSlug !== null || !conflictPicks[c.slug]}
+                      onClick={() =>
+                        conflictPicks[c.slug] && handleAdoptOne(c.slug, conflictPicks[c.slug])
+                      }
+                      className="h-7 px-3 rounded-[6px] bg-[var(--accent-primary)] text-[var(--accent-primary-text)] text-[12px] disabled:opacity-50"
+                    >
+                      {adoptingSlug === c.slug ? 'Adopting...' : 'Adopt selected copy'}
+                    </button>
+                  </div>
+                  <div className="flex flex-col gap-1">
+                    {c.instances.map((inst) => (
+                      <label key={inst.path} className="flex items-center gap-2 font-mono text-[11px]">
+                        <input
+                          type="radio"
+                          name={`matrix-conflict-${c.slug}`}
+                          checked={conflictPicks[c.slug] === inst.path}
+                          onChange={() =>
+                            setConflictPicks((prev) => ({ ...prev, [c.slug]: inst.path }))
+                          }
+                        />
+                        <span>
+                          {inst.target_label}: {inst.path} (~{inst.body_tokens_est} tok)
+                        </span>
+                      </label>
+                    ))}
+                  </div>
+                  {c.diffs[0] && <DiffViewer diff={c.diffs[0]} />}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Matrix Table */}
       <div className="border border-[var(--border-hairline)] rounded-[8px] bg-[var(--bg-surface)] overflow-x-auto">
         <table className="w-full border-collapse text-left">
@@ -429,7 +645,13 @@ export const MatrixView: React.FC<{
                   colSpan={(matrix?.scope === 'project' ? 4 : 3) + visibleTargets.length}
                   className="py-10 px-4 text-center text-[13px] text-[var(--text-muted)]"
                 >
-                  No skills match the current filter. Use Adopt local or Ingest to populate your vault.
+                  {refreshing && !matrix ? (
+                    'Loading cached workbench snapshot...'
+                  ) : readyLocal.length + conflictLocal.length > 0 ? (
+                    'Vault matrix is empty. Click Adopt into vault above to start managing and syncing your discovered local skills.'
+                  ) : (
+                    'No skills match the current filter. Use + New skill, Quarantine Ingest, or stage a Plugin skill below to populate your vault.'
+                  )}
                 </td>
               </tr>
             ) : (
@@ -589,7 +811,11 @@ export const MatrixView: React.FC<{
       </div>
 
       {/* Drift Diff Native Modal Dialog */}
-      <dialog ref={driftDialogRef} aria-labelledby="drift-dialog-title">
+      <dialog
+        ref={driftDialogRef}
+        {...({ closedby: 'any' } as Record<string, string>)}
+        aria-labelledby="drift-dialog-title"
+      >
         <div className="w-[min(740px,92vw)] flex flex-col max-h-[85vh]">
           <div className="flex items-center justify-between gap-3 px-5 py-3.5 border-b border-[var(--border-hairline)]">
             <h1 id="drift-dialog-title" className="text-[16px] font-medium text-[var(--text-primary)] m-0">
@@ -643,7 +869,11 @@ export const MatrixView: React.FC<{
       </dialog>
 
       {/* New Skill Native Modal Dialog */}
-      <dialog ref={newDialogRef} aria-labelledby="new-skill-title">
+      <dialog
+        ref={newDialogRef}
+        {...({ closedby: 'any' } as Record<string, string>)}
+        aria-labelledby="new-skill-title"
+      >
         <form onSubmit={handleCreateSkill} className="w-[min(520px,92vw)] flex flex-col">
           <div className="flex items-center justify-between gap-3 px-5 py-3.5 border-b border-[var(--border-hairline)]">
             <h1 id="new-skill-title" className="text-[16px] font-medium text-[var(--text-primary)] m-0">
@@ -739,6 +969,6 @@ export const MatrixView: React.FC<{
           </div>
         </form>
       </dialog>
-    </div>
+    </section>
   );
 };

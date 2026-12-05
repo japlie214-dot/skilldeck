@@ -129,8 +129,16 @@ CREATE TABLE activity_log (
 );
 "#;
 
+const MIGRATION_2_SQL: &str = r#"
+CREATE TABLE workbench_cache (
+    cache_key    TEXT PRIMARY KEY,
+    payload_json TEXT NOT NULL,
+    updated_at   TEXT NOT NULL
+);
+"#;
+
 static MIGRATIONS: LazyLock<Migrations<'static>> =
-    LazyLock::new(|| Migrations::from_iter([M::up(MIGRATION_1_SQL)]));
+    LazyLock::new(|| Migrations::from_iter([M::up(MIGRATION_1_SQL), M::up(MIGRATION_2_SQL)]));
 
 pub fn now_rfc3339() -> String {
     time::OffsetDateTime::now_utc()
@@ -918,6 +926,41 @@ impl VaultDb {
         })?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(Into::into)
+    }
+
+    // === Persistent Workbench SWR Cache ===
+
+    pub fn get_workbench_cache(&self, cache_key: &str) -> Result<Option<(String, String)>> {
+        self.conn
+            .query_row(
+                "SELECT payload_json, updated_at FROM workbench_cache WHERE cache_key = ?1",
+                params![cache_key],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn set_workbench_cache(
+        &self,
+        cache_key: &str,
+        payload_json: &str,
+        updated_at: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO workbench_cache (cache_key, payload_json, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(cache_key) DO UPDATE SET
+               payload_json = excluded.payload_json,
+               updated_at = excluded.updated_at",
+            params![cache_key, payload_json, updated_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_workbench_cache(&self) -> Result<()> {
+        self.conn.execute("DELETE FROM workbench_cache", [])?;
+        Ok(())
     }
 }
 
