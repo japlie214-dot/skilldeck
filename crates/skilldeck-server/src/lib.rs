@@ -316,6 +316,7 @@ mod tests {
         assert!(sentinel.is_file());
 
         let file_res = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .uri("/api/v1/quarantine/..%2Fstore/files/keep-me.txt")
@@ -326,5 +327,17 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(file_res.status(), StatusCode::BAD_REQUEST);
+
+        let plugins_res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/plugins")
+                    .header(header::HOST, "127.0.0.1:3847")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(plugins_res.status(), StatusCode::OK);
     }
 }

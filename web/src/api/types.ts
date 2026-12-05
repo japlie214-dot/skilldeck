@@ -339,3 +339,32 @@ export interface ActivityRecord {
   summary: string;
   created_at: string;
 }
+
+export interface PluginSkillEntry {
+  runtime: 'claude-desktop' | 'claude-code' | 'antigravity' | string;
+  plugin_id: string;
+  plugin_name: string;
+  plugin_version: string | null;
+  enabled: boolean;
+  skill_slug: string;
+  display_name: string;
+  description: string;
+  description_chars: number;
+  body_tokens_est: number;
+  skill_dir: string;
+  skill_md_path: string;
+  content_hash: string;
+  risk_grade: RiskGrade;
+  findings_count: number;
+  already_in_vault: boolean;
+  vault_matches_hash: boolean;
+}
+
+export interface PluginDiscoveryResult {
+  skills: PluginSkillEntry[];
+  plugin_count: number;
+  enabled_skill_count: number;
+  total_description_chars: number;
+  scanned_sources: string[];
+  warnings: string[];
+}

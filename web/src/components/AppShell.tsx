@@ -10,10 +10,11 @@ import {
   Copy,
   Check,
   Download,
+  Plug,
 } from 'lucide-react';
 import type { HealthResponse, ProjectSummary } from '../api/types';
 
-export type NavView = 'matrix' | 'quarantine' | 'workspaces' | 'inspector';
+export type NavView = 'matrix' | 'quarantine' | 'workspaces' | 'plugins' | 'inspector';
 
 type ColorSchemeMode = 'dark' | 'light' | 'dark light';
 
@@ -41,6 +42,7 @@ export const AppShell: React.FC<{
   view: NavView;
   onNavigate: (view: NavView) => void;
   health: HealthResponse | null;
+  pluginsCount: number | null;
   projects: ProjectSummary[];
   scope: 'global' | 'project';
   selectedProjectId: string | null;
@@ -58,6 +60,7 @@ export const AppShell: React.FC<{
   view,
   onNavigate,
   health,
+  pluginsCount,
   projects,
   scope,
   selectedProjectId,
@@ -150,6 +153,18 @@ export const AppShell: React.FC<{
               <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
                 {projects.length}
               </span>
+            </button>
+
+            <button type="button" onClick={() => onNavigate('plugins')} className={navItemClass(view === 'plugins')}>
+              <span className="flex items-center gap-2.5">
+                <Plug size={16} strokeWidth={1.5} className="text-[var(--text-muted)]" aria-hidden="true" />
+                <span>Plugins</span>
+              </span>
+              {pluginsCount !== null && (
+                <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+                  {pluginsCount}
+                </span>
+              )}
             </button>
 
             <button type="button" onClick={onOpenAdopt} className={navItemClass(false)}>

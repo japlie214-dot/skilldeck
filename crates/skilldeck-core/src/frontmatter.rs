@@ -118,8 +118,11 @@ pub fn parse_skill_md(raw: &str) -> Result<ParsedSkillMd> {
         ));
     };
 
-    let frontmatter: SkillFrontmatter = serde_yaml_ng::from_str(yaml_block)
-        .map_err(|e| SkillError::Frontmatter(format!("YAML parse error: {}", e)))?;
+    let frontmatter: SkillFrontmatter = serde_yaml_ng::from_str(yaml_block).or_else(|orig_err| {
+        let sanitized = quote_unquoted_colon_scalars(yaml_block);
+        serde_yaml_ng::from_str(&sanitized)
+            .map_err(|_| SkillError::Frontmatter(format!("YAML parse error: {}", orig_err)))
+    })?;
 
     if frontmatter.name.trim().is_empty() {
         return Err(SkillError::Frontmatter("frontmatter 'name' must be non-empty".into()));
@@ -134,6 +137,35 @@ pub fn parse_skill_md(raw: &str) -> Result<ParsedSkillMd> {
         description_chars,
         body_tokens_est,
     })
+}
+
+/// Quotes single-line top-level scalar values like `description: foo (bar: baz)` that contain `: ` without YAML quotes.
+fn quote_unquoted_colon_scalars(yaml: &str) -> String {
+    yaml.lines()
+        .map(|line| {
+            if let Some((key, val)) = line.split_once(':') {
+                let k_trim = key.trim();
+                let v_trim = val.trim();
+                if !key.starts_with(' ')
+                    && !key.starts_with('\t')
+                    && matches!(k_trim, "description" | "compatibility" | "license" | "name")
+                    && !v_trim.is_empty()
+                    && !v_trim.starts_with('"')
+                    && !v_trim.starts_with('\'')
+                    && !v_trim.starts_with('|')
+                    && !v_trim.starts_with('>')
+                    && !v_trim.starts_with('[')
+                    && !v_trim.starts_with('{')
+                    && v_trim.contains(": ")
+                {
+                    let escaped = v_trim.replace('\\', "\\\\").replace('"', "\\\"");
+                    return format!("{}: \"{}\"", key, escaped);
+                }
+            }
+            line.to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Calibrated fast token estimator (`ceil(utf8_chars / 3.8)` per Part 3 §4.1).
@@ -187,5 +219,10 @@ mod tests {
             p3.frontmatter.allowed_tools.as_ref().unwrap().normalized_tokens(),
             vec!["Read", "Bash(git log:*)"]
         );
+
+        let unquoted_colon = "---\nname: coom\ndescription: Coordination hub. (Full plugin name: coommunity). Use for DMs.\n---\n# Body\n";
+        let p4 = parse_skill_md(unquoted_colon).unwrap();
+        assert_eq!(p4.frontmatter.name, "coom");
+        assert!(p4.frontmatter.description.contains("Full plugin name: coommunity"));
     }
 }

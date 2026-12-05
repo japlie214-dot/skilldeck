@@ -6,6 +6,7 @@ pub mod fs_ops;
 pub mod git_exclude;
 pub mod hash;
 pub mod ingest;
+pub mod plugins;
 
 pub use adopt::{
     AdoptApplyResult, AdoptConflictGroup, AdoptReadyGroup, AdoptScanResult, AdoptSelection,
@@ -31,4 +32,8 @@ pub use ingest::{
     BaselineAcceptance, DiscoveredSkillCandidate, IngestOutcome, IngestRequest, ParsedSource,
     QuarantineDetail, approve_quarantine_item, check_updates_into_quarantine, extract_archive_safe,
     get_quarantine_detail, ingest_into_quarantine, parse_source_spec, reject_quarantine_item,
+};
+pub use plugins::{
+    PluginDiscoveryResult, PluginRoots, PluginSkillEntry, scan_plugin_skills,
+    scan_plugin_skills_with_roots,
 };

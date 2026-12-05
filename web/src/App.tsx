@@ -4,6 +4,7 @@ import type { HealthResponse, MatrixResponse, ProjectSummary } from './api/types
 import { AppShell, type NavView } from './components/AppShell';
 import { InspectorView } from './views/InspectorView';
 import { MatrixView } from './views/MatrixView';
+import { PluginsView } from './views/PluginsView';
 import { QuarantineView } from './views/QuarantineView';
 import { WorkspacesView } from './views/WorkspacesView';
 
@@ -15,6 +16,7 @@ function parseRoute(): { view: NavView; slug: string | null } {
   }
   if (path === '/quarantine') return { view: 'quarantine', slug: null };
   if (path === '/workspaces') return { view: 'workspaces', slug: null };
+  if (path === '/plugins') return { view: 'plugins', slug: null };
   return { view: 'matrix', slug: null };
 }
 
@@ -31,6 +33,7 @@ export const App: React.FC = () => {
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [autoScanAdopt, setAutoScanAdopt] = useState(false);
+  const [pluginsCount, setPluginsCount] = useState<number | null>(null);
 
   const notify = useCallback((msg: string) => {
     setStatusMessage(msg);
@@ -50,6 +53,9 @@ export const App: React.FC = () => {
     } else if (nextView === 'workspaces') {
       setSelectedSlug(null);
       window.history.pushState({}, '', '/workspaces');
+    } else if (nextView === 'plugins') {
+      setSelectedSlug(null);
+      window.history.pushState({}, '', '/plugins');
     } else {
       setSelectedSlug(null);
       window.history.pushState({}, '', '/');
@@ -71,6 +77,7 @@ export const App: React.FC = () => {
       matrix: 'Matrix | Skilldeck',
       quarantine: 'Quarantine | Skilldeck',
       workspaces: 'Workspaces | Skilldeck',
+      plugins: 'Plugins | Skilldeck',
       inspector: selectedSlug ? `${selectedSlug} | Skilldeck` : 'Inspector | Skilldeck',
     };
     document.title = titleMap[view];
@@ -93,6 +100,10 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     refreshAll();
+    api
+      .plugins()
+      .then((res) => setPluginsCount(res.skills.length))
+      .catch(() => {});
   }, [refreshAll]);
 
   const handleReconcile = useCallback(async () => {
@@ -162,6 +173,7 @@ export const App: React.FC = () => {
       view={view}
       onNavigate={(v) => navigate(v)}
       health={health}
+      pluginsCount={pluginsCount}
       projects={projects}
       scope={scope}
       selectedProjectId={selectedProjectId}
@@ -202,6 +214,16 @@ export const App: React.FC = () => {
         <QuarantineView
           targets={matrix?.targets ?? []}
           onRefreshAll={refreshAll}
+          onNotify={notify}
+        />
+      )}
+      {view === 'plugins' && (
+        <PluginsView
+          onLoadedCount={setPluginsCount}
+          onStagedToQuarantine={async () => {
+            await refreshAll();
+            navigate('quarantine');
+          }}
           onNotify={notify}
         />
       )}

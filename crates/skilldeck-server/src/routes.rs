@@ -19,12 +19,13 @@ use skilldeck_lint::{
 };
 use skilldeck_sync::{
     AdoptApplyResult, AdoptScanResult, AdoptSelection, BaselineAcceptance, DirectoryDiff,
-    IngestOutcome, IngestRequest, QuarantineDetail, ReconcileSummary, ResolveAction, SyncSummary,
-    approve_quarantine_item, backup_directory, check_updates_into_quarantine,
-    collect_regular_files_sorted, compute_skill_hash, diff_skill_dirs, get_quarantine_detail,
-    ingest_into_quarantine, reconcile_all, refresh_project_git_exclude, reject_quarantine_item,
-    remove_materialized_path, resolve_drift, resolve_git_common_dir, resolve_target_skill_dir,
-    scan_adoptable, sync_all, sync_single_projection, apply_adopt,
+    IngestOutcome, IngestRequest, PluginDiscoveryResult, QuarantineDetail, ReconcileSummary,
+    ResolveAction, SyncSummary, apply_adopt, approve_quarantine_item, backup_directory,
+    check_updates_into_quarantine, collect_regular_files_sorted, compute_skill_hash,
+    diff_skill_dirs, get_quarantine_detail, ingest_into_quarantine, reconcile_all,
+    refresh_project_git_exclude, reject_quarantine_item, remove_materialized_path, resolve_drift,
+    resolve_git_common_dir, resolve_target_skill_dir, scan_adoptable, scan_plugin_skills, sync_all,
+    sync_single_projection,
 };
 
 use crate::state::{ApiEnvelope, ApiError, AppState, ok_json, run_blocking};
@@ -71,6 +72,7 @@ pub fn api_router() -> Router<AppState> {
         .route("/api/v1/profiles/{id}/apply", post(apply_profile))
         .route("/api/v1/baselines", post(create_baseline))
         .route("/api/v1/baselines/{id}", delete(delete_baseline))
+        .route("/api/v1/plugins", get(list_plugins))
         .route("/api/v1/activity", get(list_activity))
 }
 
@@ -1495,6 +1497,18 @@ async fn delete_baseline(
     })
     .await?;
     Ok(ok_json(deleted))
+}
+
+async fn list_plugins(
+    State(state): State<AppState>,
+) -> Result<Json<ApiEnvelope<PluginDiscoveryResult>>, ApiError> {
+    let st = state.clone();
+    let res = run_blocking(move || {
+        let db = st.db.lock().expect("db mutex");
+        scan_plugin_skills(&db, &st.layout)
+    })
+    .await?;
+    Ok(ok_json(res))
 }
 
 async fn list_activity(

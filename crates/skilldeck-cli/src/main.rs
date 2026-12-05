@@ -17,8 +17,8 @@ use skilldeck_sync::{
     IngestOutcome, IngestRequest, ResolveAction, apply_adopt, approve_quarantine_item,
     backup_directory, check_updates_into_quarantine, diff_skill_dirs, get_quarantine_detail,
     ingest_into_quarantine, reconcile_all, refresh_project_git_exclude, remove_materialized_path,
-    resolve_drift, resolve_git_common_dir, resolve_target_skill_dir, scan_adoptable, sync_all,
-    sync_single_projection,
+    resolve_drift, resolve_git_common_dir, resolve_target_skill_dir, scan_adoptable,
+    scan_plugin_skills, sync_all, sync_single_projection,
 };
 
 #[derive(Parser)]
@@ -140,6 +140,13 @@ enum Commands {
     Lock(LockArgs),
     /// Register or inspect local project repositories
     Project(ProjectArgs),
+    /// Discover skills bundled inside local runtime plugins (read-only)
+    Plugins {
+        #[arg(long)]
+        runtime: Option<String>,
+        #[arg(long)]
+        enabled_only: bool,
+    },
     /// Remove projections and/or delete canonical skill from vault
     Remove {
         slug: String,
@@ -293,6 +300,7 @@ fn command_name(cmd: &Commands) -> &'static str {
         Commands::Profile(_) => "profile",
         Commands::Lock(_) => "lock",
         Commands::Project(_) => "project",
+        Commands::Plugins { .. } => "plugins",
         Commands::Remove { .. } => "remove",
     }
 }
@@ -861,6 +869,52 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
         Commands::Profile(args) => handle_profile(&db, &layout, &config, &registry, args, json_mode)?,
         Commands::Lock(args) => handle_lock(&db, &layout, &config, &registry, args, json_mode)?,
         Commands::Project(args) => handle_project(&db, args, json_mode)?,
+        Commands::Plugins {
+            runtime,
+            enabled_only,
+        } => {
+            let mut result = scan_plugin_skills(&db, &layout)?;
+            if let Some(rt) = runtime {
+                result.skills.retain(|s| s.runtime == rt);
+            }
+            if enabled_only {
+                result.skills.retain(|s| s.enabled);
+            }
+            if json_mode {
+                emit_json(ExitCode::Ok, "plugins", &result, result.warnings.clone(), vec![]);
+            } else if result.skills.is_empty() {
+                println!("No plugin-bundled skills discovered.");
+            } else {
+                println!(
+                    "Discovered {} skill(s) across {} plugin(s) ({} enabled, {} catalog ch):",
+                    result.skills.len(),
+                    result.plugin_count,
+                    result.enabled_skill_count,
+                    result.total_description_chars
+                );
+                for s in &result.skills {
+                    let state = if s.enabled { "enabled" } else { "disabled" };
+                    let vault_tag = if s.vault_matches_hash {
+                        "in-vault"
+                    } else if s.already_in_vault {
+                        "vault-differs"
+                    } else {
+                        "plugin-only"
+                    };
+                    println!(
+                        "  [{:<14}] {:<24} {:<24} {:<8} risk={:<8} {} ch  ({})",
+                        s.runtime,
+                        sanitize_terminal_text(&s.plugin_name),
+                        sanitize_terminal_text(&s.skill_slug),
+                        state,
+                        s.risk_grade.as_str(),
+                        s.description_chars,
+                        vault_tag
+                    );
+                }
+            }
+            ExitCode::Ok
+        }
         Commands::Remove { slug, vault, yes } => {
             let slug = SkillSlug::parse_strict(&slug)?;
             if db.get_skill(slug.as_str())?.is_none() {

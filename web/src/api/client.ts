@@ -6,6 +6,7 @@ import type {
   HealthResponse,
   IngestOutcome,
   MatrixResponse,
+  PluginDiscoveryResult,
   ProfileRecord,
   ProjectionRecord,
   ProjectSummary,
@@ -173,4 +174,5 @@ export const api = {
     request<boolean>('DELETE', `/api/v1/baselines/${encodeURIComponent(id)}`),
 
   listActivity: () => request<ActivityRecord[]>('GET', '/api/v1/activity'),
+  plugins: () => request<PluginDiscoveryResult>('GET', '/api/v1/plugins'),
 };
