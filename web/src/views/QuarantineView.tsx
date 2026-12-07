@@ -1,13 +1,16 @@
 import React, { useEffect, useState } from 'react';
-import { Bot, Clock, FileUp, Play, ShieldAlert, Trash2, Upload } from 'lucide-react';
+import { Bot, Clock, FileUp, Play, ShieldAlert, Terminal, Trash2, Upload } from 'lucide-react';
 import { api } from '../api/client';
 import type {
+  CliExecutionResult,
   DiscoveredSkillCandidate,
   FullSecurityScanResponse,
   LlmConfig,
+  QuarantineCompatibleResponse,
   QuarantineDetail,
   QuarantineItemRecord,
 } from '../api/types';
+import { CliOutputDrawer } from '../components/CliOutputDrawer';
 import { SkillEditor } from '../components/SkillEditor';
 import { StatusPill, riskTone } from '../components/StatusPill';
 
@@ -56,6 +59,13 @@ export const QuarantineView: React.FC<{
   const [scanEffort, setScanEffort] = useState<string>(llmConfig?.reasoning_effort ?? 'medium');
   const [runningPipeline, setRunningPipeline] = useState(false);
   const [pipelineResult, setPipelineResult] = useState<FullSecurityScanResponse | null>(null);
+  const [compatibleOpts, setCompatibleOpts] = useState<QuarantineCompatibleResponse | null>(null);
+  const [selectedHarnesses, setSelectedHarnesses] = useState<string[]>([]);
+  const [installScope, setInstallScope] = useState<'user' | 'project'>('user');
+  const [installMarketplace, setInstallMarketplace] = useState('');
+  const [confirmCaution, setConfirmCaution] = useState(false);
+  const [installingCli, setInstallingCli] = useState(false);
+  const [cliResults, setCliResults] = useState<CliExecutionResult[] | null>(null);
 
   useEffect(() => {
     if (!llmConfig) return;
@@ -73,8 +83,12 @@ export const QuarantineView: React.FC<{
 
   useEffect(() => {
     setPipelineResult(null);
+    setConfirmCaution(false);
+    setCliResults(null);
     if (!selectedId) {
       setDetail(null);
+      setCompatibleOpts(null);
+      setSelectedHarnesses([]);
       return;
     }
     api
@@ -86,6 +100,18 @@ export const QuarantineView: React.FC<{
         return api.getQuarantineFile(selectedId, firstFile).then((f) => setFileContent(f.content));
       })
       .catch((err) => onNotify(err instanceof Error ? err.message : 'Failed to load detail'));
+
+    api
+      .getQuarantineCompatible(selectedId)
+      .then((compat) => {
+        setCompatibleOpts(compat);
+        setSelectedHarnesses(
+          compat.compatible_harnesses
+            .filter((h) => h.compatible && h.cli_installed)
+            .map((h) => h.harness_id),
+        );
+      })
+      .catch(() => setCompatibleOpts(null));
   }, [selectedId, onNotify]);
 
   const handleGitIngest = async (e: React.FormEvent, chosenPath?: string) => {
@@ -178,6 +204,12 @@ export const QuarantineView: React.FC<{
       });
       setPipelineResult(res);
       await onRefreshAll();
+      try {
+        const compat = await api.getQuarantineCompatible(detail.item.id);
+        setCompatibleOpts(compat);
+      } catch {
+        // ignore secondary compatibility refresh error
+      }
       if (res.llm_error) {
         onNotify(`Stage 1 finished (${res.run.verdict}); Stage 2 LLM warning: ${res.llm_error}`);
       } else {
@@ -187,6 +219,45 @@ export const QuarantineView: React.FC<{
       onNotify(err instanceof Error ? err.message : 'Quarantine scan failed');
     } finally {
       setRunningPipeline(false);
+    }
+  };
+
+  const effectiveVerdict =
+    pipelineResult?.run.verdict ??
+    compatibleOpts?.verdict ??
+    (detail?.item.risk_grade === 'critical' || detail?.item.risk_grade === 'high'
+      ? 'REJECT'
+      : detail?.item.risk_grade === 'medium'
+        ? 'CAUTION'
+        : 'APPROVE');
+
+  const handleToggleHarness = (harnessId: string) => {
+    setSelectedHarnesses((prev) =>
+      prev.includes(harnessId) ? prev.filter((id) => id !== harnessId) : [...prev, harnessId],
+    );
+  };
+
+  const handleInstallNativeCli = async () => {
+    if (!detail || selectedHarnesses.length === 0) return;
+    setInstallingCli(true);
+    setCliResults(null);
+    try {
+      const res = await api.installMarketplace({
+        harness_ids: selectedHarnesses,
+        plugin_or_source: compatibleOpts?.source_hint ?? detail.item.source_locator,
+        marketplace: installMarketplace.trim() || null,
+        scope: installScope,
+        quarantine_id: detail.item.id,
+        confirm_caution: confirmCaution,
+      });
+      setCliResults(res.results);
+      await onRefreshAll();
+      const succeeded = res.results.filter((r) => r.success).length;
+      onNotify(`Native CLI install finished (${succeeded}/${res.results.length} succeeded)`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Native CLI install failed');
+    } finally {
+      setInstallingCli(false);
     }
   };
 
@@ -567,6 +638,134 @@ export const QuarantineView: React.FC<{
                         )}
                       </div>
                     )}
+
+                    {/* §7.2 Safe Native CLI Install Drawer */}
+                    <div className="p-3 rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] flex flex-col gap-2.5 text-[12px]">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
+                          <Terminal size={14} className="text-[var(--text-muted)]" aria-hidden="true" />
+                          <span>Install via Native CLI</span>
+                        </span>
+                        <StatusPill
+                          label={effectiveVerdict}
+                          tone={
+                            effectiveVerdict === 'REJECT'
+                              ? 'danger'
+                              : effectiveVerdict === 'CAUTION'
+                                ? 'warn'
+                                : 'synced'
+                          }
+                        />
+                      </div>
+
+                      {effectiveVerdict === 'REJECT' && (
+                        <div className="p-2 rounded-[6px] border border-[var(--status-danger)]/40 bg-[var(--bg-canvas)] text-[11px] text-[var(--status-danger)]">
+                          Blocked: Security verdict is REJECT. Review findings above or delete this Quarantine snapshot.
+                        </div>
+                      )}
+
+                      {effectiveVerdict === 'CAUTION' && (
+                        <label className="flex items-start gap-2 p-2 rounded-[6px] border border-[var(--status-warn)]/40 bg-[var(--bg-canvas)] text-[11px] text-[var(--status-warn)] cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={confirmCaution}
+                            onChange={(e) => setConfirmCaution(e.target.checked)}
+                            className="mt-0.5"
+                          />
+                          <span>
+                            Security verdict is CAUTION. I reviewed the static/LLM findings and confirm installing this plugin via native harness CLI.
+                          </span>
+                        </label>
+                      )}
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <label className="inline-flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+                          <span>Scope:</span>
+                          <select
+                            aria-label="Native CLI install scope"
+                            value={installScope}
+                            onChange={(e) => setInstallScope(e.target.value as 'user' | 'project')}
+                            className="h-7 px-2 rounded-[5px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[11px] font-mono text-[var(--text-primary)]"
+                          >
+                            <option value="user">user</option>
+                            <option value="project">project</option>
+                          </select>
+                        </label>
+                        <input
+                          type="text"
+                          value={installMarketplace}
+                          onChange={(e) => setInstallMarketplace(e.target.value)}
+                          placeholder="Optional marketplace/plugin name"
+                          aria-label="Optional marketplace or plugin name"
+                          className="flex-1 min-w-[180px] h-7 px-2 rounded-[5px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[11px] font-mono text-[var(--text-primary)]"
+                        />
+                      </div>
+
+                      {compatibleOpts && compatibleOpts.compatible_harnesses.length > 0 ? (
+                        <div className="flex flex-col gap-1.5">
+                          {compatibleOpts.compatible_harnesses.map((opt) => {
+                            const enabled = opt.compatible && opt.cli_installed && effectiveVerdict !== 'REJECT';
+                            const checked = selectedHarnesses.includes(opt.harness_id);
+                            return (
+                              <label
+                                key={opt.harness_id}
+                                className={`p-2 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] flex flex-col gap-1 ${
+                                  enabled ? 'cursor-pointer hover:border-[var(--border-strong)]' : 'opacity-60 cursor-not-allowed'
+                                }`}
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="inline-flex items-center gap-2 font-medium text-[var(--text-primary)]">
+                                    <input
+                                      type="checkbox"
+                                      disabled={!enabled}
+                                      checked={checked && opt.compatible && opt.cli_installed}
+                                      onChange={() => handleToggleHarness(opt.harness_id)}
+                                    />
+                                    <span>{opt.label}</span>
+                                  </span>
+                                  <span className="font-mono text-[10px] text-[var(--text-muted)]">
+                                    {opt.cli_installed ? (opt.compatible ? 'Ready' : 'Incompatible') : 'CLI missing'}
+                                  </span>
+                                </div>
+                                <div className="font-mono text-[10px] text-[var(--text-muted)] truncate pl-5">
+                                  {opt.preview_command}
+                                </div>
+                                <div className="text-[11px] text-[var(--text-secondary)] pl-5">
+                                  {opt.reason}
+                                </div>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      ) : (
+                        <div className="text-[11px] text-[var(--text-muted)]">
+                          No native CLI targets detected for this sandbox item.
+                        </div>
+                      )}
+
+                      <div className="flex items-center justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={handleInstallNativeCli}
+                          disabled={
+                            installingCli ||
+                            selectedHarnesses.length === 0 ||
+                            effectiveVerdict === 'REJECT' ||
+                            (effectiveVerdict === 'CAUTION' && !confirmCaution)
+                          }
+                          className="h-7 px-3 rounded-[5px] bg-[var(--accent-primary)] text-white text-[12px] font-medium disabled:opacity-50 inline-flex items-center gap-1.5"
+                        >
+                          <Terminal size={12} aria-hidden="true" />
+                          <span>{installingCli ? 'Installing...' : `Install to Selected (${selectedHarnesses.length})`}</span>
+                        </button>
+                      </div>
+
+                      <CliOutputDrawer
+                        title="Native CLI Install Output"
+                        results={cliResults}
+                        onDismiss={() => setCliResults(null)}
+                      />
+                    </div>
 
                     <h3 className="text-[14px] font-medium m-0">
                       {pipelineResult

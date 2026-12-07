@@ -317,6 +317,7 @@ export const App: React.FC = () => {
             onJumpToSecurity={() => {
               document.getElementById('section-security')?.scrollIntoView({ behavior: 'smooth' });
             }}
+            onRefreshAll={() => loadWorkbench(true)}
             onNotify={notify}
           />
         )}

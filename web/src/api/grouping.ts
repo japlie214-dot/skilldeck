@@ -187,6 +187,8 @@ export const RUNTIME_DISPLAY: Record<string, string> = {
   antigravity: 'Antigravity',
   codex: 'Codex CLI',
   cursor: 'Cursor',
+  'gemini-cli': 'Gemini CLI',
+  'github-copilot': 'GitHub Copilot',
 };
 
 const ORIGIN_PRIORITY: Record<SkillOriginKind, number> = {
@@ -206,6 +208,8 @@ const RISK_RANK: Record<RiskGrade, number> = {
 function runtimeToTargetId(runtime: string): string {
   if (runtime === 'claude-desktop' || runtime === 'claude-code') return 'claude';
   if (runtime === 'codex') return 'universal_agents';
+  if (runtime === 'gemini-cli') return 'gemini_cli';
+  if (runtime === 'github-copilot') return 'copilot';
   return runtime;
 }
 
@@ -571,8 +575,15 @@ export function normalizeWorkbenchRows(snapshot: WorkbenchSnapshot | null): Unif
     mergedBuckets.set(key, list);
   }
 
-  return Array.from(mergedBuckets.values()).map((group) =>
-    mergeCandidates(group, groupMap, groupHexMap, bundleMap, overlapMap),
+  return Array.from(mergedBuckets.values())
+    .map((group) => mergeCandidates(group, groupMap, groupHexMap, bundleMap, overlapMap))
+    .sort(compareUnifiedRowsAlpha);
+}
+
+export function compareUnifiedRowsAlpha(a: UnifiedSkillRow, b: UnifiedSkillRow): number {
+  return (
+    a.slug.localeCompare(b.slug, undefined, { sensitivity: 'base' }) ||
+    a.creator.localeCompare(b.creator, undefined, { sensitivity: 'base' })
   );
 }
 
@@ -609,7 +620,7 @@ export function groupUnifiedRows(rows: UnifiedSkillRow[], mode: GroupByMode): Sk
         key: '__all__',
         label: 'All skills',
         colorHex: null,
-        rows,
+        rows: [...rows].sort(compareUnifiedRowsAlpha),
       },
     ];
   }
@@ -643,7 +654,7 @@ export function groupUnifiedRows(rows: UnifiedSkillRow[], mode: GroupByMode): Sk
   }
 
   const entries = Array.from(buckets.entries());
-  entries.sort(([aKey, aList], [bKey, bList]) => {
+  entries.sort(([aKey], [bKey]) => {
     if (aKey === 'Ungrouped') return 1;
     if (bKey === 'Ungrouped') return -1;
     if (mode === 'plugin') {
@@ -651,7 +662,7 @@ export function groupUnifiedRows(rows: UnifiedSkillRow[], mode: GroupByMode): Sk
       if (bKey === 'Independent Skills') return -1;
       if (aKey === 'antigravity-builtin') return 1;
       if (bKey === 'antigravity-builtin') return -1;
-      return bList.length - aList.length || aKey.localeCompare(bKey);
+      return aKey.localeCompare(bKey, undefined, { sensitivity: 'base' });
     }
     if (mode === 'risk') {
       const order: Record<string, number> = {
@@ -672,7 +683,7 @@ export function groupUnifiedRows(rows: UnifiedSkillRow[], mode: GroupByMode): Sk
       };
       return (order[aKey] ?? 9) - (order[bKey] ?? 9);
     }
-    return bList.length - aList.length || aKey.localeCompare(bKey);
+    return aKey.localeCompare(bKey, undefined, { sensitivity: 'base' });
   });
 
   return entries.map(([label, list], idx) => {
@@ -685,7 +696,27 @@ export function groupUnifiedRows(rows: UnifiedSkillRow[], mode: GroupByMode): Sk
       label,
       colorHex: colorForBucket(mode, label, list, idx),
       pluginBundle: bundle,
-      rows: list,
+      rows: [...list].sort(compareUnifiedRowsAlpha),
     };
   });
+}
+
+export function runtimeToCliHarnessId(runtime: string, pluginId?: string): string | null {
+  if (pluginId === 'antigravity-builtin' || runtime === 'antigravity-builtin') {
+    return null;
+  }
+  switch (runtime) {
+    case 'claude-code':
+      return 'claude-code';
+    case 'codex':
+      return 'codex';
+    case 'antigravity':
+      return 'antigravity-cli';
+    case 'gemini-cli':
+      return 'gemini-cli';
+    case 'github-copilot':
+      return 'github-copilot';
+    default:
+      return null;
+  }
 }

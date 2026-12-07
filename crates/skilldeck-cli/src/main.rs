@@ -11,10 +11,12 @@ use skilldeck_core::{
 };
 use skilldeck_lint::{RuleEngine, Severity, sanitize_terminal_text, scan_skill_dir};
 use skilldeck_sync::{
-    IngestOutcome, IngestRequest, build_tools_overview, check_tool_versions,
-    ingest_into_quarantine, ingest_markdown_into_quarantine, purge_expired_quarantine,
-    reject_quarantine_item, run_stage1_scan, run_stage2_llm_review, scan_independent_skills,
-    scan_plugin_skills, update_tools,
+    IngestOutcome, IngestRequest, MarketplaceOpResponse, build_install_commands,
+    build_tools_overview, build_uninstall_command, build_update_commands, check_tool_versions,
+    enforce_quarantine_verdict_gate, ensure_native_cli_supported, ingest_into_quarantine,
+    ingest_markdown_into_quarantine, purge_expired_quarantine, reject_quarantine_item,
+    resolve_marketplace_cli, run_cli_specs, run_stage1_scan, run_stage2_llm_review,
+    scan_independent_skills, scan_plugin_skills, sync_marketplaces_from_disk, update_tools,
 };
 
 #[derive(Parser)]
@@ -79,6 +81,8 @@ enum Commands {
     Quarantine(QuarantineArgs),
     /// Register or inspect local project repositories for project-scope discovery
     Project(ProjectArgs),
+    /// Native CLI Marketplace Orchestrator (`list`, `install`, `update`, `uninstall`)
+    Marketplace(MarketplaceArgs),
 }
 
 #[derive(Args)]
@@ -144,6 +148,49 @@ enum ProjectSub {
     },
     Remove {
         path: PathBuf,
+    },
+}
+
+#[derive(Args)]
+struct MarketplaceArgs {
+    #[command(subcommand)]
+    subcommand: MarketplaceSub,
+}
+
+#[derive(Subcommand)]
+enum MarketplaceSub {
+    /// Sync and list registered marketplaces and harness CLI capabilities
+    List,
+    /// Install a plugin/source through a harness's native CLI (blocked on REJECT quarantine verdict)
+    Install {
+        /// Comma-separated or single harness ID (`claude-code`, `codex`, `antigravity-cli`, `gemini-cli`, `github-copilot`)
+        harness_ids: String,
+        source: String,
+        #[arg(long)]
+        marketplace: Option<String>,
+        #[arg(long, default_value = "user")]
+        scope: String,
+        #[arg(long)]
+        quarantine_id: Option<String>,
+        #[arg(long)]
+        confirm_caution: bool,
+    },
+    /// Update a plugin or marketplace catalog through a harness's native CLI
+    Update {
+        harness: String,
+        #[arg(long)]
+        plugin: Option<String>,
+        #[arg(long)]
+        marketplace: Option<String>,
+        #[arg(long, default_value = "user")]
+        scope: String,
+    },
+    /// Uninstall a plugin through a harness's native CLI
+    Uninstall {
+        harness: String,
+        plugin: String,
+        #[arg(long, default_value = "user")]
+        scope: String,
     },
 }
 
@@ -220,6 +267,7 @@ fn command_name(cmd: &Commands) -> &'static str {
         Commands::Tools(_) => "tools",
         Commands::Quarantine(_) => "quarantine",
         Commands::Project(_) => "project",
+        Commands::Marketplace(_) => "marketplace",
     }
 }
 
@@ -498,6 +546,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             handle_quarantine(&db, &layout, &config, &registry, args, json_mode)
         }
         Commands::Project(args) => handle_project(&db, args, json_mode),
+        Commands::Marketplace(args) => handle_marketplace(&db, args, json_mode).await,
         Commands::Ui { .. } => unreachable!(),
     }
 }
@@ -651,6 +700,191 @@ fn handle_project(db: &VaultDb, args: ProjectArgs, json_mode: bool) -> Result<Ex
             } else {
                 println!("Unregistered '{}'.", sanitize_terminal_text(&rec.name));
             }
+        }
+    }
+    Ok(ExitCode::Ok)
+}
+
+fn cli_effective_quarantine_verdict(db: &VaultDb, id: &str) -> Result<String> {
+    if let Some(entry) = db.get_quarantine_entry(id)?
+        && let Some(run_id) = entry.latest_scan_run_id
+        && let Some(run) = db.get_scan_run(&run_id)?
+    {
+        return Ok(run.verdict);
+    }
+    let item = db
+        .get_quarantine_item(id)?
+        .ok_or_else(|| SkillError::NotFound(format!("quarantine item '{}'", id)))?;
+    let v = match item.risk_grade.as_str() {
+        "critical" | "high" => "REJECT",
+        "medium" => "CAUTION",
+        _ => "APPROVE",
+    };
+    Ok(v.to_string())
+}
+
+fn print_marketplace_op_text(op: &MarketplaceOpResponse) {
+    for r in &op.results {
+        println!(
+            "[{}] {} -> exit={} ({}ms)",
+            sanitize_terminal_text(&r.harness_id),
+            sanitize_terminal_text(&r.command_line),
+            r.exit_code,
+            r.duration_ms
+        );
+        if !r.stdout.trim().is_empty() {
+            println!("{}", sanitize_terminal_text(r.stdout.trim()));
+        }
+        if !r.stderr.trim().is_empty() {
+            eprintln!("{}", sanitize_terminal_text(r.stderr.trim()));
+        }
+    }
+}
+
+fn finish_marketplace_op(resp: MarketplaceOpResponse, json_mode: bool) -> ExitCode {
+    let failures: Vec<String> = resp
+        .results
+        .iter()
+        .filter(|r| !r.success)
+        .map(|r| {
+            format!(
+                "[{}] `{}` failed with exit code {}",
+                r.harness_id, r.command_line, r.exit_code
+            )
+        })
+        .collect();
+    let code = if failures.is_empty() {
+        ExitCode::Ok
+    } else {
+        ExitCode::GeneralError
+    };
+    if json_mode {
+        emit_json(code, "marketplace", &resp, vec![], failures);
+    } else {
+        print_marketplace_op_text(&resp);
+    }
+    code
+}
+
+async fn handle_marketplace(
+    db: &VaultDb,
+    args: MarketplaceArgs,
+    json_mode: bool,
+) -> Result<ExitCode> {
+    match args.subcommand {
+        MarketplaceSub::List => {
+            let overview = sync_marketplaces_from_disk(db)?;
+            if json_mode {
+                emit_json(ExitCode::Ok, "marketplace", &overview, vec![], vec![]);
+            } else {
+                println!("Harness CLI Capabilities:");
+                for h in &overview.harnesses {
+                    println!(
+                        "  {:<18} {:<16} installed={} ({})",
+                        sanitize_terminal_text(&h.harness_id),
+                        format!("{:?}", h.mode),
+                        h.cli_installed,
+                        sanitize_terminal_text(&h.note)
+                    );
+                }
+                println!("Registered Marketplaces ({}):", overview.marketplaces.len());
+                for m in &overview.marketplaces {
+                    println!(
+                        "  [{}] {} -> {} (auto_update={})",
+                        sanitize_terminal_text(&m.harness_id),
+                        sanitize_terminal_text(&m.name),
+                        sanitize_terminal_text(&m.source_url),
+                        m.auto_update
+                    );
+                }
+            }
+        }
+        MarketplaceSub::Install {
+            harness_ids,
+            source,
+            marketplace,
+            scope,
+            quarantine_id,
+            confirm_caution,
+        } => {
+            let harnesses: Vec<String> = harness_ids
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect();
+            if harnesses.is_empty() {
+                return Err(SkillError::InvalidArgs(
+                    "provide at least one target harness id".into(),
+                ));
+            }
+            for h in &harnesses {
+                ensure_native_cli_supported(h)?;
+            }
+            if let Some(ref qid) = quarantine_id {
+                let verdict = cli_effective_quarantine_verdict(db, qid)?;
+                enforce_quarantine_verdict_gate(&verdict, confirm_caution)?;
+            }
+            let mut specs = Vec::new();
+            for h in &harnesses {
+                let bin = resolve_marketplace_cli(h).ok_or_else(|| {
+                    SkillError::NotFound(format!("native CLI for harness '{}' is not installed", h))
+                })?;
+                specs.extend(build_install_commands(
+                    h,
+                    bin,
+                    &source,
+                    marketplace.as_deref(),
+                    Some(&scope),
+                )?);
+            }
+            let results = run_cli_specs(&specs).await?;
+            let overview = sync_marketplaces_from_disk(db)?;
+            let resp = MarketplaceOpResponse { results, overview };
+            return Ok(finish_marketplace_op(resp, json_mode));
+        }
+        MarketplaceSub::Update {
+            harness,
+            plugin,
+            marketplace,
+            scope,
+        } => {
+            ensure_native_cli_supported(&harness)?;
+            let bin = resolve_marketplace_cli(&harness).ok_or_else(|| {
+                SkillError::NotFound(format!(
+                    "native CLI for harness '{}' is not installed",
+                    harness
+                ))
+            })?;
+            let specs = build_update_commands(
+                &harness,
+                bin,
+                plugin.as_deref(),
+                marketplace.as_deref(),
+                Some(&scope),
+            )?;
+            let results = run_cli_specs(&specs).await?;
+            let overview = sync_marketplaces_from_disk(db)?;
+            let resp = MarketplaceOpResponse { results, overview };
+            return Ok(finish_marketplace_op(resp, json_mode));
+        }
+        MarketplaceSub::Uninstall {
+            harness,
+            plugin,
+            scope,
+        } => {
+            ensure_native_cli_supported(&harness)?;
+            let bin = resolve_marketplace_cli(&harness).ok_or_else(|| {
+                SkillError::NotFound(format!(
+                    "native CLI for harness '{}' is not installed",
+                    harness
+                ))
+            })?;
+            let spec = build_uninstall_command(&harness, bin, &plugin, Some(&scope))?;
+            let results = run_cli_specs(&[spec]).await?;
+            let overview = sync_marketplaces_from_disk(db)?;
+            let resp = MarketplaceOpResponse { results, overview };
+            return Ok(finish_marketplace_op(resp, json_mode));
         }
     }
     Ok(ExitCode::Ok)

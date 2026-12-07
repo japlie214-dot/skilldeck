@@ -1,8 +1,9 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowLeft, FileText, GitCompare, Package, ShieldCheck } from 'lucide-react';
+import { ArrowLeft, FileText, GitCompare, Package, RefreshCw, ShieldCheck, Terminal, Trash2 } from 'lucide-react';
 import { api } from '../api/client';
-import { RUNTIME_DISPLAY, type SkillSourceCopy } from '../api/grouping';
-import type { DirectoryDiff, PathInspectResponse, PluginBundleEntry } from '../api/types';
+import { RUNTIME_DISPLAY, runtimeToCliHarnessId, type SkillSourceCopy } from '../api/grouping';
+import type { CliExecutionResult, DirectoryDiff, PathInspectResponse, PluginBundleEntry } from '../api/types';
+import { CliOutputDrawer } from '../components/CliOutputDrawer';
 import { DiffViewer } from '../components/DiffViewer';
 import { MarkdownPreview } from '../components/MarkdownPreview';
 import { SkillEditor } from '../components/SkillEditor';
@@ -24,8 +25,9 @@ export const InspectorView: React.FC<{
   target: InspectTarget;
   onBack: () => void;
   onJumpToSecurity: () => void;
+  onRefreshAll?: () => Promise<void>;
   onNotify: (msg: string) => void;
-}> = ({ target, onBack, onJumpToSecurity, onNotify }) => {
+}> = ({ target, onBack, onJumpToSecurity, onRefreshAll, onNotify }) => {
   const [inspect, setInspect] = useState<PathInspectResponse | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [activeFile, setActiveFile] = useState('SKILL.md');
@@ -33,12 +35,17 @@ export const InspectorView: React.FC<{
   const [tab, setTab] = useState<InspectorTab>(target.initialTab ?? 'preview');
   const [diffResult, setDiffResult] = useState<DirectoryDiff | null>(null);
   const [diffLoading, setDiffLoading] = useState(false);
+  const [cliBusyKey, setCliBusyKey] = useState<string | null>(null);
+  const [confirmUninstallKey, setConfirmUninstallKey] = useState<string | null>(null);
+  const [cliResults, setCliResults] = useState<CliExecutionResult[] | null>(null);
 
   useEffect(() => {
     let cancelled = false;
     setInspect(null);
     setErrorMsg(null);
     setDiffResult(null);
+    setConfirmUninstallKey(null);
+    setCliResults(null);
     setTab(target.initialTab ?? 'preview');
 
     const load = async () => {
@@ -106,6 +113,62 @@ export const InspectorView: React.FC<{
       onNotify(err instanceof Error ? err.message : 'Diff comparison failed');
     } finally {
       setDiffLoading(false);
+    }
+  };
+
+  const bundlePluginArg = (bundle: PluginBundleEntry, harnessId: string): string =>
+    harnessId === 'claude-code' && bundle.plugin_id.includes('@')
+      ? bundle.plugin_id
+      : bundle.plugin_name;
+
+  const handleBundleUpdate = async (bundle: PluginBundleEntry, harnessId: string) => {
+    const opKey = `update:${bundle.plugin_id}:${harnessId}`;
+    setCliBusyKey(opKey);
+    setConfirmUninstallKey(null);
+    try {
+      const res = await api.updateMarketplace({
+        harness_id: harnessId,
+        plugin: bundlePluginArg(bundle, harnessId),
+        marketplace: bundle.marketplace || null,
+        scope: 'user',
+      });
+      setCliResults(res.results);
+      if (onRefreshAll) await onRefreshAll();
+      const ok = res.results.every((r) => r.success);
+      onNotify(
+        ok
+          ? `Updated ${bundle.plugin_name} via ${harnessId}`
+          : `Update failed for ${bundle.plugin_name} (${harnessId})`,
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'CLI update failed');
+    } finally {
+      setCliBusyKey(null);
+    }
+  };
+
+  const handleBundleUninstall = async (bundle: PluginBundleEntry, harnessId: string) => {
+    const opKey = `uninstall:${bundle.plugin_id}:${harnessId}`;
+    setCliBusyKey(opKey);
+    setConfirmUninstallKey(null);
+    try {
+      const res = await api.uninstallMarketplace({
+        harness_id: harnessId,
+        plugin: bundlePluginArg(bundle, harnessId),
+        scope: 'user',
+      });
+      setCliResults(res.results);
+      if (onRefreshAll) await onRefreshAll();
+      const ok = res.results.every((r) => r.success);
+      onNotify(
+        ok
+          ? `Uninstalled ${bundle.plugin_name} via ${harnessId}`
+          : `Uninstall failed for ${bundle.plugin_name} (${harnessId})`,
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'CLI uninstall failed');
+    } finally {
+      setCliBusyKey(null);
     }
   };
 
@@ -381,6 +444,108 @@ export const InspectorView: React.FC<{
                         ))}
                       </ul>
                     )}
+                  </div>
+                )}
+
+                {target.bundles && target.bundles.length > 0 && (
+                  <div className="p-3 rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] flex flex-col gap-2.5 text-[12px]">
+                    <div className="flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
+                      <Terminal size={14} strokeWidth={1.5} aria-hidden="true" />
+                      <span>Native CLI Lifecycle</span>
+                    </div>
+
+                    {target.bundles.map((bundle) => {
+                      const harnessId = runtimeToCliHarnessId(bundle.runtime, bundle.plugin_id);
+                      const bundleKey = `${bundle.runtime}:${bundle.plugin_id}`;
+                      const updateKey = `update:${bundle.plugin_id}:${harnessId}`;
+                      const uninstallKey = `uninstall:${bundle.plugin_id}:${harnessId}`;
+                      const awaitingConfirm = confirmUninstallKey === uninstallKey;
+                      return (
+                        <div
+                          key={bundleKey}
+                          className="p-2.5 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] flex flex-col gap-2"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-col min-w-0">
+                              <span className="font-mono text-[12px] text-[var(--text-primary)] truncate">
+                                {bundle.plugin_name} · {RUNTIME_DISPLAY[bundle.runtime] ?? bundle.runtime}
+                              </span>
+                              <span className="font-mono text-[10px] text-[var(--text-muted)] truncate">
+                                {bundle.marketplace || bundle.plugin_id} · v{bundle.version ?? 'unversioned'}
+                              </span>
+                            </div>
+
+                            {harnessId ? (
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  disabled={cliBusyKey !== null}
+                                  onClick={() => handleBundleUpdate(bundle, harnessId)}
+                                  className="h-7 px-2.5 rounded-[5px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-50 inline-flex items-center gap-1"
+                                >
+                                  <RefreshCw
+                                    size={11}
+                                    className={cliBusyKey === updateKey ? 'animate-spin' : ''}
+                                    aria-hidden="true"
+                                  />
+                                  <span>{cliBusyKey === updateKey ? 'Updating...' : 'Update via CLI'}</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={cliBusyKey !== null}
+                                  onClick={() =>
+                                    setConfirmUninstallKey(awaitingConfirm ? null : uninstallKey)
+                                  }
+                                  className="h-7 px-2.5 rounded-[5px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[11px] font-medium text-[var(--status-danger)] hover:bg-[var(--bg-subtle)] disabled:opacity-50 inline-flex items-center gap-1"
+                                >
+                                  <Trash2 size={11} aria-hidden="true" />
+                                  <span>Uninstall</span>
+                                </button>
+                              </div>
+                            ) : (
+                              <span className="font-mono text-[10px] px-2 py-0.5 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-muted)]">
+                                Observe-only runtime
+                              </span>
+                            )}
+                          </div>
+
+                          {harnessId && awaitingConfirm && (
+                            <div className="p-2 rounded-[5px] border border-[var(--status-danger)]/40 bg-[var(--bg-subtle)] flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                              <span className="text-[var(--text-secondary)]">
+                                Run native CLI uninstall on <strong className="font-mono text-[var(--text-primary)]">{harnessId}</strong> for{' '}
+                                <strong className="font-mono text-[var(--text-primary)]">
+                                  {bundlePluginArg(bundle, harnessId)}
+                                </strong>
+                                ?
+                              </span>
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmUninstallKey(null)}
+                                  className="h-6 px-2 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-muted)]"
+                                >
+                                  Cancel
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={cliBusyKey !== null}
+                                  onClick={() => handleBundleUninstall(bundle, harnessId)}
+                                  className="h-6 px-2.5 rounded-[4px] bg-[var(--status-danger)] text-white font-medium disabled:opacity-50"
+                                >
+                                  {cliBusyKey === uninstallKey ? 'Removing...' : 'Confirm Uninstall'}
+                                </button>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+
+                    <CliOutputDrawer
+                      title="Native CLI Output"
+                      results={cliResults}
+                      onDismiss={() => setCliResults(null)}
+                    />
                   </div>
                 )}
               </div>

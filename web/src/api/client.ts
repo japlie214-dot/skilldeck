@@ -5,9 +5,12 @@ import type {
   IngestOutcome,
   LlmConfig,
   LlmSettingsResponse,
+  MarketplaceOpResponse,
+  MarketplacesOverview,
   PathInspectResponse,
   PluginDiscoveryResult,
   ProjectSummary,
+  QuarantineCompatibleResponse,
   QuarantineDetail,
   QuarantineItemRecord,
   ScanBaselineRecord,
@@ -154,4 +157,30 @@ export const api = {
   getLlmSettings: () => request<LlmSettingsResponse>('GET', '/api/v1/settings/llm'),
   updateLlmSettings: (config: LlmConfig) =>
     request<LlmSettingsResponse>('PUT', '/api/v1/settings/llm', config),
+
+  getQuarantineCompatible: (id: string) =>
+    request<QuarantineCompatibleResponse>(
+      'GET',
+      `/api/v1/quarantine/${encodeURIComponent(id)}/compatible`,
+    ),
+  getMarketplaces: () => request<MarketplacesOverview>('GET', '/api/v1/marketplaces'),
+  installMarketplace: (payload: {
+    harness_ids: string[];
+    plugin_or_source: string;
+    marketplace?: string | null;
+    scope?: string;
+    quarantine_id?: string | null;
+    confirm_caution?: boolean;
+  }) => request<MarketplaceOpResponse>('POST', '/api/v1/marketplace/install', payload),
+  updateMarketplace: (payload: {
+    harness_id: string;
+    plugin?: string | null;
+    marketplace?: string | null;
+    scope?: string;
+  }) => request<MarketplaceOpResponse>('POST', '/api/v1/marketplace/update', payload),
+  uninstallMarketplace: (payload: {
+    harness_id: string;
+    plugin: string;
+    scope?: string;
+  }) => request<MarketplaceOpResponse>('POST', '/api/v1/marketplace/uninstall', payload),
 };

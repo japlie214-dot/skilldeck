@@ -23,13 +23,17 @@ use skilldeck_lint::{
     detect_trigger_overlaps, lint_single_skill, scan_skill_dir,
 };
 use skilldeck_sync::{
-    ApiProviderOption, CliHarnessStatus, DirectoryDiff, IndependentDiscoveryResult,
-    IngestOutcome, IngestRequest, LlmVerdictReport, PluginDiscoveryResult, QuarantineDetail,
-    Stage1ScanOutcome, ToolsOverview, build_tools_overview, check_tool_versions,
-    collect_regular_files_sorted, detect_api_providers, detect_cli_harnesses, diff_skill_dirs,
-    get_quarantine_detail, ingest_into_quarantine, ingest_markdown_into_quarantine,
-    purge_expired_quarantine, reject_quarantine_item, run_stage1_scan, run_stage2_llm_review,
-    scan_independent_skills, scan_plugin_skills, update_tools,
+    ApiProviderOption, CliHarnessStatus, CompatibleHarnessOption, DirectoryDiff,
+    IndependentDiscoveryResult, IngestOutcome, IngestRequest, LlmVerdictReport,
+    MarketplaceOpResponse, MarketplacesOverview, PluginDiscoveryResult, QuarantineDetail,
+    Stage1ScanOutcome, ToolsOverview, build_install_commands, build_tools_overview,
+    build_uninstall_command, build_update_commands, check_tool_versions,
+    collect_regular_files_sorted, detect_api_providers, detect_cli_harnesses,
+    detect_compatible_harnesses, diff_skill_dirs, enforce_quarantine_verdict_gate,
+    ensure_native_cli_supported, get_quarantine_detail, ingest_into_quarantine,
+    ingest_markdown_into_quarantine, purge_expired_quarantine, reject_quarantine_item,
+    resolve_marketplace_cli, run_cli_specs, run_stage1_scan, run_stage2_llm_review,
+    scan_independent_skills, scan_plugin_skills, sync_marketplaces_from_disk, update_tools,
 };
 
 use crate::state::{
@@ -60,6 +64,17 @@ pub fn api_router() -> Router<AppState> {
         .route(
             "/api/v1/quarantine/{id}/files/{*rel_path}",
             get(get_quarantine_file),
+        )
+        .route(
+            "/api/v1/quarantine/{id}/compatible",
+            get(get_quarantine_compatible),
+        )
+        .route("/api/v1/marketplaces", get(get_marketplaces))
+        .route("/api/v1/marketplace/install", post(post_marketplace_install))
+        .route("/api/v1/marketplace/update", post(post_marketplace_update))
+        .route(
+            "/api/v1/marketplace/uninstall",
+            post(post_marketplace_uninstall),
         )
         .route("/api/v1/projects", get(list_projects).post(create_project))
         .route("/api/v1/projects/{id}", delete(delete_project))
@@ -130,6 +145,8 @@ fn runtime_to_target_id(runtime: &str) -> &str {
         "antigravity" => "antigravity",
         "codex" => "universal_agents",
         "cursor" => "cursor",
+        "gemini-cli" => "gemini_cli",
+        "github-copilot" => "copilot",
         other => other,
     }
 }
@@ -1789,4 +1806,210 @@ async fn post_security_scan(
         llm_report,
         llm_error,
     }))
+}
+
+#[derive(Serialize)]
+struct QuarantineCompatibleResponse {
+    quarantine_id: String,
+    verdict: String,
+    source_hint: String,
+    compatible_harnesses: Vec<CompatibleHarnessOption>,
+}
+
+fn effective_quarantine_verdict(
+    db: &skilldeck_core::VaultDb,
+    id: &str,
+) -> Result<String, SkillError> {
+    if let Ok(Some(entry)) = db.get_quarantine_entry(id)
+        && let Some(run_id) = entry.latest_scan_run_id
+        && let Ok(Some(run)) = db.get_scan_run(&run_id)
+    {
+        return Ok(run.verdict);
+    }
+    let item = db
+        .get_quarantine_item(id)?
+        .ok_or_else(|| SkillError::NotFound(format!("quarantine item '{}'", id)))?;
+    let v = match item.risk_grade.as_str() {
+        "critical" | "high" => "REJECT",
+        "medium" => "CAUTION",
+        _ => "APPROVE",
+    };
+    Ok(v.to_string())
+}
+
+async fn get_quarantine_compatible(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<ApiEnvelope<QuarantineCompatibleResponse>>, ApiError> {
+    validate_single_segment_id(&id)?;
+    let st = state.clone();
+    let res = run_blocking(move || {
+        let db = st.db.lock().expect("db mutex");
+        let item = db
+            .get_quarantine_item(&id)?
+            .ok_or_else(|| SkillError::NotFound(format!("quarantine item '{}'", id)))?;
+        let verdict = effective_quarantine_verdict(&db, &id)?;
+        let staged_dir = st.layout.quarantine_item_dir(&id).join("staged");
+        let source_hint = item
+            .source_url
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| staged_dir.to_string_lossy().to_string());
+        let compatible_harnesses = detect_compatible_harnesses(&staged_dir, &source_hint);
+        Ok(QuarantineCompatibleResponse {
+            quarantine_id: id,
+            verdict,
+            source_hint,
+            compatible_harnesses,
+        })
+    })
+    .await?;
+    Ok(ok_json(res))
+}
+
+async fn get_marketplaces(
+    State(state): State<AppState>,
+) -> Result<Json<ApiEnvelope<MarketplacesOverview>>, ApiError> {
+    let st = state.clone();
+    let ov = run_blocking(move || {
+        let db = st.db.lock().expect("db mutex");
+        sync_marketplaces_from_disk(&db)
+    })
+    .await?;
+    Ok(ok_json(ov))
+}
+
+#[derive(Deserialize)]
+struct MarketplaceInstallReq {
+    harness_ids: Vec<String>,
+    plugin_or_source: String,
+    #[serde(default)]
+    marketplace: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    quarantine_id: Option<String>,
+    #[serde(default)]
+    confirm_caution: bool,
+}
+
+async fn post_marketplace_install(
+    State(state): State<AppState>,
+    Json(req): Json<MarketplaceInstallReq>,
+) -> Result<Json<ApiEnvelope<MarketplaceOpResponse>>, ApiError> {
+    if req.harness_ids.is_empty() {
+        return Err(ApiError(SkillError::InvalidArgs(
+            "select at least one target harness".into(),
+        )));
+    }
+    for h in &req.harness_ids {
+        ensure_native_cli_supported(h)?;
+    }
+
+    let _guard = state.sync_lock.lock().await;
+
+    if let Some(ref qid) = req.quarantine_id {
+        validate_single_segment_id(qid)?;
+        let db = state.db.lock().expect("db mutex");
+        let verdict = effective_quarantine_verdict(&db, qid)?;
+        enforce_quarantine_verdict_gate(&verdict, req.confirm_caution)?;
+    }
+
+    let mut all_specs = Vec::new();
+    for h in &req.harness_ids {
+        let bin = resolve_marketplace_cli(h).ok_or_else(|| {
+            SkillError::NotFound(format!("native CLI for harness '{}' is not installed on PATH", h))
+        })?;
+        let specs = build_install_commands(
+            h,
+            bin,
+            &req.plugin_or_source,
+            req.marketplace.as_deref(),
+            req.scope.as_deref(),
+        )?;
+        all_specs.extend(specs);
+    }
+
+    let results = run_cli_specs(&all_specs).await?;
+    let st = state.clone();
+    let overview = run_blocking(move || {
+        let db = st.db.lock().expect("db mutex");
+        sync_marketplaces_from_disk(&db)
+    })
+    .await?;
+
+    Ok(ok_json(MarketplaceOpResponse { results, overview }))
+}
+
+#[derive(Deserialize)]
+struct MarketplaceUpdateReq {
+    harness_id: String,
+    #[serde(default)]
+    plugin: Option<String>,
+    #[serde(default)]
+    marketplace: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
+}
+
+async fn post_marketplace_update(
+    State(state): State<AppState>,
+    Json(req): Json<MarketplaceUpdateReq>,
+) -> Result<Json<ApiEnvelope<MarketplaceOpResponse>>, ApiError> {
+    ensure_native_cli_supported(&req.harness_id)?;
+    let _guard = state.sync_lock.lock().await;
+    let bin = resolve_marketplace_cli(&req.harness_id).ok_or_else(|| {
+        SkillError::NotFound(format!(
+            "native CLI for harness '{}' is not installed on PATH",
+            req.harness_id
+        ))
+    })?;
+    let specs = build_update_commands(
+        &req.harness_id,
+        bin,
+        req.plugin.as_deref(),
+        req.marketplace.as_deref(),
+        req.scope.as_deref(),
+    )?;
+    let results = run_cli_specs(&specs).await?;
+    let st = state.clone();
+    let overview = run_blocking(move || {
+        let db = st.db.lock().expect("db mutex");
+        sync_marketplaces_from_disk(&db)
+    })
+    .await?;
+
+    Ok(ok_json(MarketplaceOpResponse { results, overview }))
+}
+
+#[derive(Deserialize)]
+struct MarketplaceUninstallReq {
+    harness_id: String,
+    plugin: String,
+    #[serde(default)]
+    scope: Option<String>,
+}
+
+async fn post_marketplace_uninstall(
+    State(state): State<AppState>,
+    Json(req): Json<MarketplaceUninstallReq>,
+) -> Result<Json<ApiEnvelope<MarketplaceOpResponse>>, ApiError> {
+    ensure_native_cli_supported(&req.harness_id)?;
+    let _guard = state.sync_lock.lock().await;
+    let bin = resolve_marketplace_cli(&req.harness_id).ok_or_else(|| {
+        SkillError::NotFound(format!(
+            "native CLI for harness '{}' is not installed on PATH",
+            req.harness_id
+        ))
+    })?;
+    let spec = build_uninstall_command(&req.harness_id, bin, &req.plugin, req.scope.as_deref())?;
+    let results = run_cli_specs(&[spec]).await?;
+    let st = state.clone();
+    let overview = run_blocking(move || {
+        let db = st.db.lock().expect("db mutex");
+        sync_marketplaces_from_disk(&db)
+    })
+    .await?;
+
+    Ok(ok_json(MarketplaceOpResponse { results, overview }))
 }

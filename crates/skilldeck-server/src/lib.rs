@@ -993,4 +993,127 @@ mod tests {
         assert_eq!(verify_json["data"]["config"]["model"], "gpt-5.4");
         assert_eq!(verify_json["data"]["config"]["reasoning_effort"], "high");
     }
+
+    #[tokio::test]
+    async fn marketplace_endpoints_enforce_observe_only_and_reject_gate() {
+        let tmp = tempdir().unwrap();
+        let layout = VaultLayout::from_home(tmp.path().join("vault")).unwrap();
+        layout.ensure_dirs().unwrap();
+        let db = VaultDb::open_in_memory().unwrap();
+        let registry = skilldeck_core::AdaptersRegistry::load(&layout.adapters_toml()).unwrap();
+        let cfg = skilldeck_core::GlobalConfig::default();
+
+        // Stage a risky markdown item (Trojan Source bidi override -> critical -> REJECT)
+        let detail = skilldeck_sync::ingest_markdown_into_quarantine(
+            &db,
+            &layout,
+            &cfg,
+            &registry,
+            "risky.md",
+            "---\nname: risky-q\ndescription: unsafe test\n---\nHidden \u{202E} override\n",
+        )
+        .unwrap();
+
+        let state = AppState {
+            home: layout.home.clone(),
+            layout: layout.clone(),
+            db: Arc::new(Mutex::new(db)),
+            sync_lock: Arc::new(tokio::sync::Mutex::new(())),
+            workbench_cache: Arc::new(Mutex::new(WorkbenchCacheStore::default())),
+            bound_port: 3847,
+        };
+        let app = build_router(state);
+
+        // 1. GET /api/v1/marketplaces returns harness capabilities cleanly
+        let list_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/marketplaces")
+                    .header(header::HOST, "127.0.0.1:3847")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_res.status(), StatusCode::OK);
+        let list_bytes = axum::body::to_bytes(list_res.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let list_json: serde_json::Value = serde_json::from_slice(&list_bytes).unwrap();
+        assert!(list_json["data"]["harnesses"].as_array().unwrap().len() >= 8);
+
+        // 2. GET /api/v1/quarantine/{id}/compatible returns verdict & compatible harnesses
+        let comp_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/quarantine/{}/compatible", detail.item.id))
+                    .header(header::HOST, "127.0.0.1:3847")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(comp_res.status(), StatusCode::OK);
+        let comp_bytes = axum::body::to_bytes(comp_res.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let comp_json: serde_json::Value = serde_json::from_slice(&comp_bytes).unwrap();
+        assert_eq!(comp_json["data"]["verdict"], "REJECT");
+        let source_hint = comp_json["data"]["source_hint"]
+            .as_str()
+            .expect("source_hint string");
+        assert!(
+            source_hint.ends_with("staged"),
+            "expected markdown quarantine source_hint to point to staged dir, got: {}",
+            source_hint
+        );
+        assert!(!comp_json["data"]["compatible_harnesses"].as_array().unwrap().is_empty());
+
+        // 3. Negative: POST /api/v1/marketplace/install blocked for REJECT quarantine item -> 409 CONFLICT
+        let rejected = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/marketplace/install")
+                    .header(header::HOST, "127.0.0.1:3847")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::ORIGIN, "http://127.0.0.1:3847")
+                    .header("x-skilldeck-client", "ui")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "harness_ids": ["claude-code"],
+                            "plugin_or_source": "risky-q",
+                            "quarantine_id": detail.item.id,
+                            "confirm_caution": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), StatusCode::CONFLICT);
+
+        // 4. Negative: observe-only harness blocked on uninstall -> 409 CONFLICT
+        let obs_uninstall = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/marketplace/uninstall")
+                    .header(header::HOST, "127.0.0.1:3847")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::ORIGIN, "http://127.0.0.1:3847")
+                    .header("x-skilldeck-client", "ui")
+                    .body(Body::from(
+                        r#"{"harness_id":"cursor","plugin":"ui-helper"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(obs_uninstall.status(), StatusCode::CONFLICT);
+    }
 }

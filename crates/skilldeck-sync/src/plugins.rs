@@ -96,6 +96,8 @@ pub struct PluginRoots {
     pub antigravity_builtin_dirs: Vec<PathBuf>,
     pub codex_plugin_dirs: Vec<PathBuf>,
     pub cursor_plugin_dirs: Vec<PathBuf>,
+    pub gemini_extension_dirs: Vec<PathBuf>,
+    pub copilot_plugin_dirs: Vec<PathBuf>,
 }
 
 impl PluginRoots {
@@ -133,6 +135,8 @@ impl PluginRoots {
         let mut antigravity_builtin_dirs = Vec::new();
         let mut codex_plugin_dirs = Vec::new();
         let mut cursor_plugin_dirs = Vec::new();
+        let mut gemini_extension_dirs = Vec::new();
+        let mut copilot_plugin_dirs = Vec::new();
         if let Some(h) = &home {
             antigravity_plugin_dirs.push(h.join(".gemini/config/plugins"));
             antigravity_plugin_dirs.push(h.join(".gemini/antigravity/plugins"));
@@ -140,6 +144,9 @@ impl PluginRoots {
             antigravity_builtin_dirs.push(h.join(".gemini/antigravity/builtin"));
             codex_plugin_dirs.push(h.join(".codex/plugins"));
             cursor_plugin_dirs.push(h.join(".cursor/plugins"));
+            gemini_extension_dirs.push(h.join(".gemini/extensions"));
+            copilot_plugin_dirs.push(h.join(".copilot/installed-plugins"));
+            copilot_plugin_dirs.push(h.join(".copilot/plugins"));
         }
 
         Self {
@@ -149,6 +156,8 @@ impl PluginRoots {
             antigravity_builtin_dirs,
             codex_plugin_dirs,
             cursor_plugin_dirs,
+            gemini_extension_dirs,
+            copilot_plugin_dirs,
         }
     }
 }
@@ -273,6 +282,41 @@ pub fn scan_plugin_skills_with_roots(
             scan_dir_plugins(
                 "cursor",
                 cursor_dir,
+                &engine,
+                &mut skills,
+                &mut bundles,
+                &mut seen_keys,
+                &mut seen_plugins,
+                &mut seen_bundles,
+                &mut warnings,
+            );
+        }
+    }
+
+    // 7. Gemini CLI extensions (~/.gemini/extensions)
+    for gemini_dir in &roots.gemini_extension_dirs {
+        if gemini_dir.is_dir() {
+            scanned_sources.push(gemini_dir.to_string_lossy().to_string());
+            scan_dir_plugins(
+                "gemini-cli",
+                gemini_dir,
+                &engine,
+                &mut skills,
+                &mut bundles,
+                &mut seen_keys,
+                &mut seen_plugins,
+                &mut seen_bundles,
+                &mut warnings,
+            );
+        }
+    }
+
+    // 8. GitHub Copilot CLI plugins (~/.copilot/installed-plugins, ~/.copilot/plugins)
+    for copilot_dir in &roots.copilot_plugin_dirs {
+        if copilot_dir.is_dir() {
+            scanned_sources.push(copilot_dir.to_string_lossy().to_string());
+            scan_copilot_plugins(
+                copilot_dir,
                 &engine,
                 &mut skills,
                 &mut bundles,
@@ -576,6 +620,86 @@ fn scan_dir_plugins(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn scan_copilot_plugins(
+    plugins_dir: &Path,
+    engine: &RuleEngine,
+    skills: &mut Vec<PluginSkillEntry>,
+    bundles: &mut Vec<PluginBundleEntry>,
+    seen_keys: &mut BTreeSet<(String, String, String)>,
+    seen_plugins: &mut BTreeSet<(String, String)>,
+    seen_bundles: &mut BTreeSet<String>,
+    warnings: &mut Vec<String>,
+) {
+    let Ok(entries) = std::fs::read_dir(plugins_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let folder = entry.file_name().to_string_lossy().to_string();
+        if folder.starts_with('.') {
+            continue;
+        }
+        let has_direct_plugin = path.join("skills").is_dir()
+            || path.join("SKILL.md").is_file()
+            || path.join(".claude-plugin/plugin.json").is_file()
+            || path.join(".github/plugin/plugin.json").is_file()
+            || path.join("plugin.json").is_file();
+        if has_direct_plugin {
+            let meta = read_plugin_manifest_meta(&path);
+            let name = meta.name.unwrap_or_else(|| folder.clone());
+            seen_plugins.insert(("github-copilot".into(), folder.clone()));
+            collect_skills_from_plugin_root(
+                "github-copilot",
+                &folder,
+                &name,
+                meta.version,
+                true,
+                &path,
+                engine,
+                skills,
+                bundles,
+                seen_keys,
+                seen_bundles,
+                warnings,
+            );
+        } else if let Ok(nested) = std::fs::read_dir(&path) {
+            // Two-level `~/.copilot/installed-plugins/<marketplace>/<plugin>` layout
+            for sub in nested.flatten() {
+                let sub_path = sub.path();
+                if !sub_path.is_dir() {
+                    continue;
+                }
+                let sub_name = sub.file_name().to_string_lossy().to_string();
+                if sub_name.starts_with('.') {
+                    continue;
+                }
+                let meta = read_plugin_manifest_meta(&sub_path);
+                let display = meta.name.unwrap_or_else(|| sub_name.clone());
+                let plugin_id = format!("{}@{}", display, folder);
+                seen_plugins.insert(("github-copilot".into(), plugin_id.clone()));
+                collect_skills_from_plugin_root(
+                    "github-copilot",
+                    &plugin_id,
+                    &display,
+                    meta.version,
+                    true,
+                    &sub_path,
+                    engine,
+                    skills,
+                    bundles,
+                    seen_keys,
+                    seen_bundles,
+                    warnings,
+                );
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn collect_skills_from_plugin_root(
     runtime: &str,
     plugin_id: &str,
@@ -826,6 +950,7 @@ fn read_plugin_manifest_meta(dir: &Path) -> PluginManifestMeta {
         ".claude-plugin/plugin.json",
         ".codex-plugin/plugin.json",
         ".cursor-plugin/plugin.json",
+        ".github/plugin/plugin.json",
         "gemini-extension.json",
         "plugin.json",
     ] {
@@ -859,6 +984,7 @@ fn collect_plugin_components(install_dir: &Path) -> (PluginComponentCounts, Vec<
         ".claude-plugin/plugin.json",
         ".codex-plugin/plugin.json",
         ".cursor-plugin/plugin.json",
+        ".github/plugin/plugin.json",
         "gemini-extension.json",
         "plugin.json",
     ] {
@@ -1125,6 +1251,35 @@ mod tests {
         )
         .unwrap();
 
+        // 6. Gemini CLI extension fixture
+        let gemini_exts = tmp.path().join("DotGeminiExtensions");
+        std::fs::create_dir_all(gemini_exts.join("cloud-helper/skills/gcp-deploy")).unwrap();
+        std::fs::write(
+            gemini_exts.join("cloud-helper/gemini-extension.json"),
+            r#"{"name": "cloud-helper", "version": "0.9.0", "author": "Google Gemini"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            gemini_exts.join("cloud-helper/skills/gcp-deploy/SKILL.md"),
+            "---\nname: gcp-deploy\ndescription: Deploy Cloud Run\n---\n# GCP\n",
+        )
+        .unwrap();
+
+        // 7. GitHub Copilot CLI installed-plugins/<marketplace>/<plugin> fixture
+        let copilot_plugins = tmp.path().join("DotCopilotPlugins");
+        std::fs::create_dir_all(copilot_plugins.join("github-official/pr-review/.github/plugin")).unwrap();
+        std::fs::create_dir_all(copilot_plugins.join("github-official/pr-review/skills/review-pr")).unwrap();
+        std::fs::write(
+            copilot_plugins.join("github-official/pr-review/.github/plugin/plugin.json"),
+            r#"{"name": "pr-review", "version": "1.5.0", "author": "GitHub"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            copilot_plugins.join("github-official/pr-review/skills/review-pr/SKILL.md"),
+            "---\nname: review-pr\ndescription: Review pull requests\n---\n# PR\n",
+        )
+        .unwrap();
+
         let roots = PluginRoots {
             claude_desktop_dir: Some(cd_root),
             claude_code_dir: Some(cc_root),
@@ -1132,13 +1287,23 @@ mod tests {
             antigravity_builtin_dirs: vec![ag_builtin],
             codex_plugin_dirs: vec![codex_plugins],
             cursor_plugin_dirs: vec![cursor_plugins],
+            gemini_extension_dirs: vec![gemini_exts],
+            copilot_plugin_dirs: vec![copilot_plugins],
         };
 
         let result = scan_plugin_skills_with_roots(&db, &layout, &roots).unwrap();
-        assert_eq!(result.plugin_count, 6);
-        assert_eq!(result.skills.len(), 6);
-        assert_eq!(result.enabled_skill_count, 5); // unslop disabled
-        assert_eq!(db.list_plugins().unwrap().len(), 6);
+        assert_eq!(result.plugin_count, 8);
+        assert_eq!(result.skills.len(), 8);
+        assert_eq!(result.enabled_skill_count, 7); // unslop disabled
+        assert_eq!(db.list_plugins().unwrap().len(), 8);
+
+        let gcp = result.skills.iter().find(|s| s.skill_slug == "gcp-deploy").unwrap();
+        assert_eq!(gcp.runtime, "gemini-cli");
+        assert_eq!(gcp.creator, "Google Gemini");
+
+        let pr_rev = result.skills.iter().find(|s| s.skill_slug == "review-pr").unwrap();
+        assert_eq!(pr_rev.runtime, "github-copilot");
+        assert_eq!(pr_rev.marketplace.as_deref(), Some("github-official"));
 
         let audit = result.skills.iter().find(|s| s.skill_slug == "audit").unwrap();
         assert_eq!(audit.runtime, "codex");

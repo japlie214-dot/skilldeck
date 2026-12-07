@@ -250,8 +250,35 @@ test('keeps rows with same slug but different creator separate (negative collisi
   assert.deepEqual(
     rows.map((r) => ({ slug: r.slug, creator: r.creator, kind: r.kind })),
     [
-      { slug: 'watch', creator: 'You (Local)', kind: 'local' },
       { slug: 'watch', creator: 'Bradley Bonanno', kind: 'plugin' },
+      { slug: 'watch', creator: 'You (Local)', kind: 'local' },
     ],
+  );
+});
+
+test('sorts rows and group buckets alphabetically (case-insensitive) across modes', () => {
+  const rows = normalizeWorkbenchRows(
+    makeSnapshot({
+      pluginSkills: [
+        makePlugin({ plugin_id: 'zebra', plugin_name: 'zebra', skill_slug: 'z-skill', creator: 'Zed' }),
+        makePlugin({ plugin_id: 'alpha', plugin_name: 'alpha', skill_slug: 'Alpha-skill', creator: 'Amy' }),
+        makePlugin({ plugin_id: 'alpha', plugin_name: 'alpha', skill_slug: 'beta-skill', creator: 'Amy' }),
+      ],
+    }),
+  );
+
+  assert.deepEqual(
+    rows.map((r) => r.slug),
+    ['Alpha-skill', 'beta-skill', 'z-skill'],
+  );
+
+  const byPlugin = groupUnifiedRows(rows, 'plugin');
+  assert.deepEqual(
+    byPlugin.map((b) => b.label),
+    ['alpha', 'zebra'],
+  );
+  assert.deepEqual(
+    byPlugin[0].rows.map((r) => r.slug),
+    ['Alpha-skill', 'beta-skill'],
   );
 });

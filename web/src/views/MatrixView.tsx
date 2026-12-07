@@ -5,7 +5,9 @@ import {
   ChevronRight,
   Layers,
   Package,
+  RefreshCw,
   Search,
+  Store,
   Upload,
 } from 'lucide-react';
 import { api } from '../api/client';
@@ -16,8 +18,14 @@ import {
   type GroupByMode,
   type UnifiedSkillRow,
 } from '../api/grouping';
-import type { TargetInfo, WorkbenchSnapshot } from '../api/types';
+import type {
+  CliExecutionResult,
+  MarketplacesOverview,
+  TargetInfo,
+  WorkbenchSnapshot,
+} from '../api/types';
 import { BudgetBar } from '../components/BudgetBar';
+import { CliOutputDrawer } from '../components/CliOutputDrawer';
 import { ColumnHeaderHelp, HoverTip } from '../components/ColumnHeaderHelp';
 import { SkillActionMenu, type ActionMenuAnchor } from '../components/SkillActionMenu';
 import { StatusPill, riskTone } from '../components/StatusPill';
@@ -51,8 +59,54 @@ export const MatrixView: React.FC<{
   const [selectedItemKey, setSelectedItemKey] = useState<string | null>(null);
   const [menuAnchor, setMenuAnchor] = useState<ActionMenuAnchor | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [showMarketplaces, setShowMarketplaces] = useState(false);
+  const [mpOverview, setMpOverview] = useState<MarketplacesOverview | null>(null);
+  const [mpLoading, setMpLoading] = useState(false);
+  const [mpBusyHarness, setMpBusyHarness] = useState<string | null>(null);
+  const [mpCliResults, setMpCliResults] = useState<CliExecutionResult[] | null>(null);
 
   const searchRef = useRef<HTMLInputElement | null>(null);
+
+  const loadMarketplaces = async () => {
+    setMpLoading(true);
+    try {
+      const ov = await api.getMarketplaces();
+      setMpOverview(ov);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Failed to load marketplaces');
+    } finally {
+      setMpLoading(false);
+    }
+  };
+
+  const handleToggleMarketplaces = () => {
+    const next = !showMarketplaces;
+    setShowMarketplaces(next);
+    if (next && !mpOverview) {
+      void loadMarketplaces();
+    }
+  };
+
+  const handleUpdateHarnessCatalog = async (harnessId: string, marketplaceName?: string) => {
+    const busyId = marketplaceName ? `${harnessId}:${marketplaceName}` : harnessId;
+    setMpBusyHarness(busyId);
+    try {
+      const res = await api.updateMarketplace({
+        harness_id: harnessId,
+        marketplace: marketplaceName || null,
+        scope: 'user',
+      });
+      setMpOverview(res.overview);
+      setMpCliResults(res.results);
+      await onRefresh();
+      const ok = res.results.every((r) => r.success);
+      onNotify(ok ? `Catalog updated for ${harnessId}` : `Catalog update finished with errors (${harnessId})`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Catalog update failed');
+    } finally {
+      setMpBusyHarness(null);
+    }
+  };
 
   const allRows = useMemo(() => normalizeWorkbenchRows(workbench), [workbench]);
 
@@ -290,6 +344,20 @@ export const MatrixView: React.FC<{
 
           <button
             type="button"
+            onClick={handleToggleMarketplaces}
+            aria-expanded={showMarketplaces}
+            className={`inline-flex items-center gap-1.5 h-8 px-2.5 rounded-[6px] border text-[12px] ${
+              showMarketplaces
+                ? 'border-[var(--border-strong)] bg-[var(--bg-raised)] text-[var(--text-primary)] font-medium'
+                : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'
+            }`}
+          >
+            <Store size={14} strokeWidth={1.5} aria-hidden="true" />
+            <span>Marketplaces</span>
+          </button>
+
+          <button
+            type="button"
             onClick={onGoQuarantine}
             className="inline-flex items-center gap-1.5 h-8 px-3 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[13px] text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
           >
@@ -298,6 +366,101 @@ export const MatrixView: React.FC<{
           </button>
         </div>
       </div>
+
+      {showMarketplaces && (
+        <div className="p-3 rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] flex flex-col gap-3 text-[12px]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-col gap-0.5">
+              <span className="font-medium text-[var(--text-primary)]">
+                Registered Marketplaces & Harness CLI Capabilities
+              </span>
+              <span className="text-[11px] text-[var(--text-muted)]">
+                Native CLI harnesses delegate catalog/plugin updates cleanly; observe-only runtimes never mutate live config.
+              </span>
+            </div>
+            <button
+              type="button"
+              disabled={mpLoading}
+              onClick={loadMarketplaces}
+              className="h-7 px-2.5 rounded-[5px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[11px] inline-flex items-center gap-1 hover:bg-[var(--bg-raised)]"
+            >
+              <RefreshCw size={11} className={mpLoading ? 'animate-spin' : ''} aria-hidden="true" />
+              <span>Sync from disk</span>
+            </button>
+          </div>
+
+          {mpOverview && (
+            <>
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2">
+                {mpOverview.harnesses.map((h) => {
+                  const canUpdateCatalog =
+                    h.mode === 'full_native_cli' &&
+                    h.cli_installed &&
+                    ['claude-code', 'codex', 'gemini-cli', 'github-copilot'].includes(h.harness_id);
+                  return (
+                    <div
+                      key={h.harness_id}
+                      className="p-2 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] flex flex-col gap-1"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-medium text-[var(--text-primary)]">{h.label}</span>
+                        <span className="font-mono text-[10px] px-1.5 py-0.5 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-muted)]">
+                          {h.mode === 'full_native_cli'
+                            ? h.cli_installed
+                              ? 'Native CLI'
+                              : 'CLI missing'
+                            : 'Observe-only'}
+                        </span>
+                      </div>
+                      <span className="text-[11px] text-[var(--text-secondary)]">{h.note}</span>
+                      {canUpdateCatalog && (
+                        <div className="pt-1 flex justify-end">
+                          <button
+                            type="button"
+                            disabled={mpBusyHarness !== null}
+                            onClick={() => handleUpdateHarnessCatalog(h.harness_id)}
+                            className="h-6 px-2 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[11px] hover:bg-[var(--bg-subtle)] disabled:opacity-50"
+                          >
+                            {mpBusyHarness === h.harness_id ? 'Updating...' : 'Update Catalog'}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+
+              {mpOverview.marketplaces.length > 0 && (
+                <div className="flex flex-col gap-1">
+                  <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                    Registered catalogs ({mpOverview.marketplaces.length})
+                  </span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {mpOverview.marketplaces.map((m) => (
+                      <div
+                        key={m.id}
+                        className="px-2 py-1 rounded-[5px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] flex items-center gap-2 font-mono text-[11px]"
+                      >
+                        <span className="text-[var(--text-primary)]">{m.name}</span>
+                        <span className="text-[var(--text-muted)]">({m.harness_id})</span>
+                        {m.auto_update && (
+                          <span className="text-[10px] text-[var(--status-synced)]">auto</span>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </>
+          )}
+
+          <CliOutputDrawer
+            title="Marketplace CLI Output"
+            results={mpCliResults}
+            onDismiss={() => setMpCliResults(null)}
+          />
+        </div>
+      )}
 
       {/* Filter Chips + Grouping Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3 py-1">

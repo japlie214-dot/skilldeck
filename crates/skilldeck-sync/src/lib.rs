@@ -4,6 +4,7 @@ pub mod hash;
 pub mod ingest;
 pub mod inventory;
 pub mod llm_review;
+pub mod marketplace;
 pub mod pipeline;
 pub mod plugins;
 pub mod tools;
@@ -31,6 +32,13 @@ pub use llm_review::{
     build_bounded_review_prompt, build_cli_invocation_spec, detect_api_providers,
     detect_cli_harnesses, isolation_badge_for_harness, parse_llm_verdict_json,
     run_stage2_llm_review,
+};
+pub use marketplace::{
+    CliExecutionResult, CompatibleHarnessOption, HarnessCapability, MarketplaceOpResponse,
+    MarketplacesOverview, NativeCliCommandSpec, OrchestratorMode, build_install_commands,
+    build_uninstall_command, build_update_commands, detect_compatible_harnesses,
+    enforce_quarantine_verdict_gate, ensure_native_cli_supported, execute_cli_spec,
+    list_harness_capabilities, resolve_marketplace_cli, run_cli_specs, sync_marketplaces_from_disk,
 };
 pub use pipeline::{
     EngineRunStatus, Stage1ScanOutcome, TargetShape, detect_target_shape, run_stage1_scan,

@@ -233,12 +233,25 @@ CREATE TABLE tool_versions (
 );
 "#;
 
+const MIGRATION_5_SQL: &str = r#"
+CREATE TABLE marketplaces (
+    id             TEXT PRIMARY KEY,
+    harness_id     TEXT NOT NULL,
+    name           TEXT NOT NULL,
+    source_url     TEXT NOT NULL,
+    auto_update    INTEGER NOT NULL DEFAULT 0 CHECK (auto_update IN (0, 1)),
+    last_synced_at TEXT NOT NULL
+);
+CREATE INDEX idx_marketplaces_harness ON marketplaces(harness_id);
+"#;
+
 static MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
     Migrations::from_iter([
         M::up(MIGRATION_1_SQL),
         M::up(MIGRATION_2_SQL),
         M::up(MIGRATION_3_SQL),
         M::up(MIGRATION_4_SQL),
+        M::up(MIGRATION_5_SQL),
     ])
 });
 
@@ -304,6 +317,16 @@ pub struct PluginRecord {
     pub manifest_json: String,
     pub component_counts_json: String,
     pub discovered_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MarketplaceRecord {
+    pub id: String,
+    pub harness_id: String,
+    pub name: String,
+    pub source_url: String,
+    pub auto_update: bool,
+    pub last_synced_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1057,6 +1080,90 @@ impl VaultDb {
         Ok(count.max(0) as usize)
     }
 
+    // === Marketplaces Registry (v0.6.0 Sec 8.1) ===
+
+    pub fn upsert_marketplace(&self, mp: &MarketplaceRecord) -> Result<()> {
+        self.conn.execute(
+            r#"
+            INSERT INTO marketplaces (id, harness_id, name, source_url, auto_update, last_synced_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                source_url = excluded.source_url,
+                auto_update = excluded.auto_update,
+                last_synced_at = excluded.last_synced_at
+            "#,
+            params![
+                mp.id,
+                mp.harness_id,
+                mp.name,
+                mp.source_url,
+                i32::from(mp.auto_update),
+                mp.last_synced_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn replace_marketplaces_for_harness(
+        &self,
+        harness_id: &str,
+        items: &[MarketplaceRecord],
+    ) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM marketplaces WHERE harness_id = ?1",
+            params![harness_id],
+        )?;
+        for mp in items {
+            tx.execute(
+                r#"
+                INSERT INTO marketplaces (id, harness_id, name, source_url, auto_update, last_synced_at)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                ON CONFLICT(id) DO UPDATE SET
+                    name = excluded.name,
+                    source_url = excluded.source_url,
+                    auto_update = excluded.auto_update,
+                    last_synced_at = excluded.last_synced_at
+                "#,
+                params![
+                    mp.id,
+                    mp.harness_id,
+                    mp.name,
+                    mp.source_url,
+                    i32::from(mp.auto_update),
+                    mp.last_synced_at,
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_marketplaces(&self) -> Result<Vec<MarketplaceRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, harness_id, name, source_url, auto_update, last_synced_at FROM marketplaces ORDER BY harness_id, name",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(MarketplaceRecord {
+                id: r.get(0)?,
+                harness_id: r.get(1)?,
+                name: r.get(2)?,
+                source_url: r.get(3)?,
+                auto_update: r.get::<_, i32>(4)? != 0,
+                last_synced_at: r.get(5)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn delete_marketplace(&self, id: &str) -> Result<bool> {
+        let count = self
+            .conn
+            .execute("DELETE FROM marketplaces WHERE id = ?1", params![id])?;
+        Ok(count > 0)
+    }
+
     // === Managed Tool Versions (v0.6.0) ===
 
     pub fn upsert_tool_version(&self, rec: &ToolVersionRecord) -> Result<()> {
@@ -1737,5 +1844,20 @@ mod tests {
         assert_eq!(projects[0].name, "repo");
         assert_eq!(db.quarantine_entry_count().unwrap(), 0);
         assert!(db.list_latest_scan_runs().unwrap().is_empty());
+        assert!(db.list_marketplaces().unwrap().is_empty());
+
+        let mp = MarketplaceRecord {
+            id: "claude-code:heydamir".into(),
+            harness_id: "claude-code".into(),
+            name: "heydamir".into(),
+            source_url: "https://github.com/heydamir/unslop.git".into(),
+            auto_update: true,
+            last_synced_at: now_rfc3339(),
+        };
+        db.upsert_marketplace(&mp).unwrap();
+        let mps = db.list_marketplaces().unwrap();
+        assert_eq!(mps.len(), 1);
+        assert_eq!(mps[0].name, "heydamir");
+        assert!(db.delete_marketplace("claude-code:heydamir").unwrap());
     }
 }

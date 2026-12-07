@@ -9,9 +9,10 @@ pub mod slug;
 pub use adapters::{AdaptersRegistry, ResolvedTarget, TargetDef};
 pub use config::{GlobalConfig, LlmConfig};
 pub use db::{
-    ActivityRecord, PluginRecord, ProjectRecord, ProjectionRecord, QuarantineEntryRecord,
-    QuarantineItemRecord, ScanBaselineRecord, ScanFindingRecord, ScanRunRecord, SkillGroupRecord,
-    SkillRecord, ToolVersionRecord, VaultDb, new_uuid_v7, now_plus_days_rfc3339, now_rfc3339,
+    ActivityRecord, MarketplaceRecord, PluginRecord, ProjectRecord, ProjectionRecord,
+    QuarantineEntryRecord, QuarantineItemRecord, ScanBaselineRecord, ScanFindingRecord,
+    ScanRunRecord, SkillGroupRecord, SkillRecord, ToolVersionRecord, VaultDb, new_uuid_v7,
+    now_plus_days_rfc3339, now_rfc3339,
 };
 pub use error::{ExitCode, Result, SkillError};
 pub use frontmatter::{

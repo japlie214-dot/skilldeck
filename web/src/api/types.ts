@@ -432,6 +432,61 @@ export interface FullSecurityScanResponse {
   llm_error: string | null;
 }
 
+export interface MarketplaceRecord {
+  id: string;
+  harness_id: string;
+  name: string;
+  source_url: string;
+  auto_update: boolean;
+  last_synced_at: string;
+}
+
+export interface HarnessCapability {
+  harness_id: string;
+  label: string;
+  mode: 'full_native_cli' | 'observe_only';
+  cli_installed: boolean;
+  binary_path: string | null;
+  note: string;
+}
+
+export interface MarketplacesOverview {
+  marketplaces: MarketplaceRecord[];
+  harnesses: HarnessCapability[];
+}
+
+export interface CompatibleHarnessOption {
+  harness_id: string;
+  label: string;
+  cli_installed: boolean;
+  compatible: boolean;
+  reason: string;
+  preview_command: string;
+}
+
+export interface QuarantineCompatibleResponse {
+  quarantine_id: string;
+  verdict: SecurityVerdict;
+  source_hint: string;
+  compatible_harnesses: CompatibleHarnessOption[];
+}
+
+export interface CliExecutionResult {
+  harness_id: string;
+  action: string;
+  command_line: string;
+  exit_code: number;
+  success: boolean;
+  stdout: string;
+  stderr: string;
+  duration_ms: number;
+}
+
+export interface MarketplaceOpResponse {
+  results: CliExecutionResult[];
+  overview: MarketplacesOverview;
+}
+
 export interface WorkbenchSnapshot {
   scope: 'global' | 'project';
   project_id: string | null;
