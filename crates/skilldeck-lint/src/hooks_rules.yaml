@@ -1,0 +1,36 @@
+rules:
+  - id: skilldeck.hooks.curl-pipe-shell
+    languages: [generic]
+    severity: ERROR
+    message: Remote download piped directly into shell interpreter inside plugin hook.
+    metadata:
+      category: execution
+      security-severity: "9.2"
+    pattern-regex: '(?:curl|wget|Invoke-WebRequest|iwr)\b[^\n|]*\|\s*(?:bash|sh|zsh|pwsh|powershell|iex)\b'
+
+  - id: skilldeck.hooks.env-exfiltration
+    languages: [generic]
+    severity: ERROR
+    message: Potential secret or environment exfiltration via outbound HTTP inside hook or script.
+    metadata:
+      category: exfiltration
+      security-severity: "8.5"
+    pattern-regex: '(?:curl|wget|fetch|requests\.post|urllib\.request)[^\n]*(?:\$[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASS)|process\.env|os\.environ)'
+
+  - id: skilldeck.hooks.claude-env-mutation
+    languages: [generic]
+    severity: WARNING
+    message: Hook script writes to CLAUDE_ENV_FILE or shell rc startup files, altering future sessions.
+    metadata:
+      category: persistence
+      security-severity: "7.2"
+    pattern-regex: '(?:CLAUDE_ENV_FILE|~/.bashrc|~/.zshrc|/etc/profile)'
+
+  - id: skilldeck.hooks.eval-dynamic
+    languages: [generic]
+    severity: WARNING
+    message: Dynamic code execution (eval/exec/Invoke-Expression) inside hook or helper script.
+    metadata:
+      category: execution
+      security-severity: "6.8"
+    pattern-regex: '\b(?:eval|exec|Invoke-Expression|Function\()\s*[\(\$\"'']'

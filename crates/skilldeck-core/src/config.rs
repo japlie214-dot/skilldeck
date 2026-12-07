@@ -15,6 +15,51 @@ pub struct GlobalConfig {
     pub budgets: BudgetConfig,
     #[serde(default)]
     pub ingest: IngestConfig,
+    #[serde(default)]
+    pub llm: LlmConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LlmConfig {
+    /// "off" | "cli" | "api"
+    #[serde(default = "default_llm_mode")]
+    pub mode: String,
+    /// "cc" | "agy" | "codex"
+    #[serde(default = "default_cli_harness")]
+    pub cli_harness: String,
+    /// "openai" | "anthropic" | "gemini" | "nv_build" | "ollama" | "openai_compatible"
+    #[serde(default = "default_api_provider")]
+    pub api_provider: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    /// "low" | "medium" | "high"
+    #[serde(default = "default_reasoning_effort")]
+    pub reasoning_effort: String,
+}
+
+fn default_llm_mode() -> String {
+    "off".to_string()
+}
+fn default_cli_harness() -> String {
+    "cc".to_string()
+}
+fn default_api_provider() -> String {
+    "openai_compatible".to_string()
+}
+fn default_reasoning_effort() -> String {
+    "medium".to_string()
+}
+
+impl Default for LlmConfig {
+    fn default() -> Self {
+        Self {
+            mode: default_llm_mode(),
+            cli_harness: default_cli_harness(),
+            api_provider: default_api_provider(),
+            model: None,
+            reasoning_effort: default_reasoning_effort(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -136,6 +181,7 @@ impl Default for GlobalConfig {
             server: ServerConfig::default(),
             budgets: BudgetConfig::default(),
             ingest: IngestConfig::default(),
+            llm: LlmConfig::default(),
         }
     }
 }
@@ -147,6 +193,16 @@ impl GlobalConfig {
         }
         let raw = std::fs::read_to_string(path)?;
         toml::from_str(&raw).map_err(|e| SkillError::Config(format!("invalid config.toml: {}", e)))
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let encoded = toml::to_string_pretty(self)
+            .map_err(|e| SkillError::Config(format!("failed to serialize config.toml: {}", e)))?;
+        std::fs::write(path, encoded)?;
+        Ok(())
     }
 
     pub fn default_sync_mode(&self) -> &str {

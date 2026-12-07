@@ -1,41 +1,86 @@
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use skilldeck_core::{
-    Result, SkillSlug, VaultDb, VaultLayout, normalize_path_key, parse_skill_md, user_home_dir,
+    PluginRecord, Result, SkillSlug, VaultDb, VaultLayout, normalize_path_key, now_rfc3339,
+    parse_skill_md, user_home_dir,
 };
 use skilldeck_lint::{RuleEngine, SecurityFinding, Severity, scan_skill_dir};
 
-use crate::hash::compute_skill_hash;
+use crate::hash::{collect_regular_files_sorted, compute_skill_hash};
+use crate::inventory::file_modified_iso;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PluginComponentCounts {
+    pub skills: usize,
+    pub hooks: usize,
+    pub mcp_servers: usize,
+    pub agents: usize,
+    pub scripts: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PluginBundleEntry {
+    pub key: String,
+    pub runtime: String,
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub version: Option<String>,
+    pub creator: String,
+    pub marketplace: Option<String>,
+    pub repository: Option<String>,
+    pub license: Option<String>,
+    pub compatibility: Option<String>,
+    pub enabled: bool,
+    pub root_path: String,
+    pub content_hash: String,
+    pub component_counts: PluginComponentCounts,
+    pub assets: Vec<String>,
+    pub modified_at: Option<String>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PluginSkillEntry {
-    pub runtime: String, // "claude-desktop" | "claude-code" | "antigravity"
+    pub runtime: String, // "claude-desktop" | "claude-code" | "antigravity" | "codex" | "cursor"
     pub plugin_id: String,
     pub plugin_name: String,
     pub plugin_version: Option<String>,
     #[serde(default)]
     pub creator: String,
+    #[serde(default)]
+    pub marketplace: Option<String>,
+    #[serde(default)]
+    pub repository: Option<String>,
+    #[serde(default)]
+    pub license: Option<String>,
+    #[serde(default)]
+    pub compatibility: Option<String>,
     pub enabled: bool,
     pub skill_slug: String,
     pub display_name: String,
     pub description: String,
     pub description_chars: usize,
     pub body_tokens_est: usize,
+    #[serde(default)]
+    pub declared_version: Option<String>,
+    #[serde(default)]
+    pub modified_at: Option<String>,
+    #[serde(default)]
+    pub plugin_root: String,
     pub skill_dir: String,
     pub skill_md_path: String,
     pub content_hash: String,
     pub risk_grade: Severity,
     pub findings_count: usize,
     pub findings: Vec<SecurityFinding>,
-    pub already_in_vault: bool,
-    pub vault_matches_hash: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PluginDiscoveryResult {
     pub skills: Vec<PluginSkillEntry>,
+    #[serde(default)]
+    pub bundles: Vec<PluginBundleEntry>,
     pub plugin_count: usize,
     pub enabled_skill_count: usize,
     pub total_description_chars: usize,
@@ -49,6 +94,8 @@ pub struct PluginRoots {
     pub claude_code_dir: Option<PathBuf>,
     pub antigravity_plugin_dirs: Vec<PathBuf>,
     pub antigravity_builtin_dirs: Vec<PathBuf>,
+    pub codex_plugin_dirs: Vec<PathBuf>,
+    pub cursor_plugin_dirs: Vec<PathBuf>,
 }
 
 impl PluginRoots {
@@ -84,11 +131,15 @@ impl PluginRoots {
 
         let mut antigravity_plugin_dirs = Vec::new();
         let mut antigravity_builtin_dirs = Vec::new();
+        let mut codex_plugin_dirs = Vec::new();
+        let mut cursor_plugin_dirs = Vec::new();
         if let Some(h) = &home {
             antigravity_plugin_dirs.push(h.join(".gemini/config/plugins"));
             antigravity_plugin_dirs.push(h.join(".gemini/antigravity/plugins"));
             antigravity_builtin_dirs.push(h.join(".gemini/antigravity-cli/builtin"));
             antigravity_builtin_dirs.push(h.join(".gemini/antigravity/builtin"));
+            codex_plugin_dirs.push(h.join(".codex/plugins"));
+            cursor_plugin_dirs.push(h.join(".cursor/plugins"));
         }
 
         Self {
@@ -96,6 +147,8 @@ impl PluginRoots {
             claude_code_dir,
             antigravity_plugin_dirs,
             antigravity_builtin_dirs,
+            codex_plugin_dirs,
+            cursor_plugin_dirs,
         }
     }
 }
@@ -112,15 +165,12 @@ pub fn scan_plugin_skills_with_roots(
     roots: &PluginRoots,
 ) -> Result<PluginDiscoveryResult> {
     let engine = RuleEngine::load_with_user_dir(Some(&layout.rules_dir()))?;
-    let vault_hashes: HashMap<String, String> = db
-        .list_skills()?
-        .into_iter()
-        .map(|s| (s.slug, s.vault_hash))
-        .collect();
 
     let mut skills = Vec::new();
+    let mut bundles = Vec::new();
     let mut seen_keys: BTreeSet<(String, String, String)> = BTreeSet::new();
     let mut seen_plugins: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut seen_bundles: BTreeSet<String> = BTreeSet::new();
     let mut scanned_sources = Vec::new();
     let mut warnings = Vec::new();
 
@@ -132,10 +182,11 @@ pub fn scan_plugin_skills_with_roots(
         scan_claude_desktop(
             cd_root,
             &engine,
-            &vault_hashes,
             &mut skills,
+            &mut bundles,
             &mut seen_keys,
             &mut seen_plugins,
+            &mut seen_bundles,
             &mut warnings,
         );
     }
@@ -148,10 +199,11 @@ pub fn scan_plugin_skills_with_roots(
         scan_claude_code(
             cc_root,
             &engine,
-            &vault_hashes,
             &mut skills,
+            &mut bundles,
             &mut seen_keys,
             &mut seen_plugins,
+            &mut seen_bundles,
             &mut warnings,
         );
     }
@@ -160,13 +212,15 @@ pub fn scan_plugin_skills_with_roots(
     for ag_dir in &roots.antigravity_plugin_dirs {
         if ag_dir.is_dir() {
             scanned_sources.push(ag_dir.to_string_lossy().to_string());
-            scan_antigravity_plugins(
+            scan_dir_plugins(
+                "antigravity",
                 ag_dir,
                 &engine,
-                &vault_hashes,
                 &mut skills,
+                &mut bundles,
                 &mut seen_keys,
                 &mut seen_plugins,
+                &mut seen_bundles,
                 &mut warnings,
             );
         }
@@ -185,9 +239,46 @@ pub fn scan_plugin_skills_with_roots(
                 true,
                 builtin_dir,
                 &engine,
-                &vault_hashes,
                 &mut skills,
+                &mut bundles,
                 &mut seen_keys,
+                &mut seen_bundles,
+                &mut warnings,
+            );
+        }
+    }
+
+    // 5. Codex CLI plugins (~/.codex/plugins)
+    for codex_dir in &roots.codex_plugin_dirs {
+        if codex_dir.is_dir() {
+            scanned_sources.push(codex_dir.to_string_lossy().to_string());
+            scan_dir_plugins(
+                "codex",
+                codex_dir,
+                &engine,
+                &mut skills,
+                &mut bundles,
+                &mut seen_keys,
+                &mut seen_plugins,
+                &mut seen_bundles,
+                &mut warnings,
+            );
+        }
+    }
+
+    // 6. Cursor plugins (~/.cursor/plugins)
+    for cursor_dir in &roots.cursor_plugin_dirs {
+        if cursor_dir.is_dir() {
+            scanned_sources.push(cursor_dir.to_string_lossy().to_string());
+            scan_dir_plugins(
+                "cursor",
+                cursor_dir,
+                &engine,
+                &mut skills,
+                &mut bundles,
+                &mut seen_keys,
+                &mut seen_plugins,
+                &mut seen_bundles,
                 &mut warnings,
             );
         }
@@ -199,6 +290,32 @@ pub fn scan_plugin_skills_with_roots(
             .then_with(|| a.plugin_name.cmp(&b.plugin_name))
             .then_with(|| a.skill_slug.cmp(&b.skill_slug))
     });
+    bundles.sort_by(|a, b| a.runtime.cmp(&b.runtime).then_with(|| a.plugin_name.cmp(&b.plugin_name)));
+
+    let now = now_rfc3339();
+    let db_plugins: Vec<PluginRecord> = bundles
+        .iter()
+        .map(|b| PluginRecord {
+            id: b.key.clone(),
+            name: b.plugin_name.clone(),
+            version: b.version.clone(),
+            creator: b.creator.clone(),
+            marketplace: b.marketplace.clone(),
+            harness_id: b.runtime.clone(),
+            root_path: b.root_path.clone(),
+            content_hash: b.content_hash.clone(),
+            manifest_json: serde_json::json!({
+                "repository": b.repository,
+                "license": b.license,
+                "compatibility": b.compatibility,
+                "assets": b.assets,
+            })
+            .to_string(),
+            component_counts_json: serde_json::to_string(&b.component_counts).unwrap_or_default(),
+            discovered_at: now.clone(),
+        })
+        .collect();
+    let _ = db.replace_plugins(&db_plugins);
 
     let enabled_skill_count = skills.iter().filter(|s| s.enabled).count();
     let total_description_chars = skills
@@ -209,6 +326,7 @@ pub fn scan_plugin_skills_with_roots(
 
     Ok(PluginDiscoveryResult {
         skills,
+        bundles,
         plugin_count: seen_plugins.len(),
         enabled_skill_count,
         total_description_chars,
@@ -241,10 +359,11 @@ fn default_true() -> bool {
 fn scan_claude_desktop(
     cd_root: &Path,
     engine: &RuleEngine,
-    vault_hashes: &HashMap<String, String>,
     skills: &mut Vec<PluginSkillEntry>,
+    bundles: &mut Vec<PluginBundleEntry>,
     seen_keys: &mut BTreeSet<(String, String, String)>,
     seen_plugins: &mut BTreeSet<(String, String)>,
+    seen_bundles: &mut BTreeSet<String>,
     warnings: &mut Vec<String>,
 ) {
     let mut covered_paths: BTreeSet<String> = BTreeSet::new();
@@ -269,19 +388,20 @@ fn scan_claude_desktop(
                     continue;
                 }
                 covered_paths.insert(normalize_path_key(&install_dir));
-                let version = read_plugin_manifest_version(&install_dir);
+                let meta = read_plugin_manifest_meta(&install_dir);
                 seen_plugins.insert(("claude-desktop".into(), entry.id.clone()));
                 collect_skills_from_plugin_root(
                     "claude-desktop",
                     &entry.id,
                     &entry.name,
-                    version,
+                    meta.version,
                     entry.enabled,
                     &install_dir,
                     engine,
-                    vault_hashes,
                     skills,
+                    bundles,
                     seen_keys,
+                    seen_bundles,
                     warnings,
                 );
             }
@@ -299,20 +419,21 @@ fn scan_claude_desktop(
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| "plugin".into());
-            let (name, version) = read_plugin_manifest(&plugin_dir)
-                .unwrap_or_else(|| (folder_name.clone(), None));
+            let meta = read_plugin_manifest_meta(&plugin_dir);
+            let name = meta.name.unwrap_or_else(|| folder_name.clone());
             seen_plugins.insert(("claude-desktop".into(), folder_name.clone()));
             collect_skills_from_plugin_root(
                 "claude-desktop",
                 &folder_name,
                 &name,
-                version,
+                meta.version,
                 true,
                 &plugin_dir,
                 engine,
-                vault_hashes,
                 skills,
+                bundles,
                 seen_keys,
+                seen_bundles,
                 warnings,
             );
         }
@@ -343,10 +464,11 @@ struct ClaudeSettings {
 fn scan_claude_code(
     cc_root: &Path,
     engine: &RuleEngine,
-    vault_hashes: &HashMap<String, String>,
     skills: &mut Vec<PluginSkillEntry>,
+    bundles: &mut Vec<PluginBundleEntry>,
     seen_keys: &mut BTreeSet<(String, String, String)>,
     seen_plugins: &mut BTreeSet<(String, String)>,
+    seen_bundles: &mut BTreeSet<String>,
     warnings: &mut Vec<String>,
 ) {
     let settings_path = cc_root.join("settings.json");
@@ -389,7 +511,8 @@ fn scan_claude_code(
             if !install_dir.is_dir() {
                 continue;
             }
-            let version = entry.version.or_else(|| read_plugin_manifest_version(&install_dir));
+            let meta = read_plugin_manifest_meta(&install_dir);
+            let version = entry.version.or(meta.version);
             collect_skills_from_plugin_root(
                 "claude-code",
                 &plugin_id,
@@ -398,9 +521,10 @@ fn scan_claude_code(
                 enabled,
                 &install_dir,
                 engine,
-                vault_hashes,
                 skills,
+                bundles,
                 seen_keys,
+                seen_bundles,
                 warnings,
             );
         }
@@ -408,13 +532,15 @@ fn scan_claude_code(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn scan_antigravity_plugins(
+fn scan_dir_plugins(
+    runtime: &str,
     plugins_dir: &Path,
     engine: &RuleEngine,
-    vault_hashes: &HashMap<String, String>,
     skills: &mut Vec<PluginSkillEntry>,
+    bundles: &mut Vec<PluginBundleEntry>,
     seen_keys: &mut BTreeSet<(String, String, String)>,
     seen_plugins: &mut BTreeSet<(String, String)>,
+    seen_bundles: &mut BTreeSet<String>,
     warnings: &mut Vec<String>,
 ) {
     let Ok(entries) = std::fs::read_dir(plugins_dir) else {
@@ -429,19 +555,21 @@ fn scan_antigravity_plugins(
         if folder.starts_with('.') {
             continue;
         }
-        let (name, version) = read_plugin_manifest(&path).unwrap_or_else(|| (folder.clone(), None));
-        seen_plugins.insert(("antigravity".into(), folder.clone()));
+        let meta = read_plugin_manifest_meta(&path);
+        let name = meta.name.unwrap_or_else(|| folder.clone());
+        seen_plugins.insert((runtime.to_string(), folder.clone()));
         collect_skills_from_plugin_root(
-            "antigravity",
+            runtime,
             &folder,
             &name,
-            version,
+            meta.version,
             true,
             &path,
             engine,
-            vault_hashes,
             skills,
+            bundles,
             seen_keys,
+            seen_bundles,
             warnings,
         );
     }
@@ -456,11 +584,26 @@ fn collect_skills_from_plugin_root(
     enabled: bool,
     install_dir: &Path,
     engine: &RuleEngine,
-    vault_hashes: &HashMap<String, String>,
     skills: &mut Vec<PluginSkillEntry>,
+    bundles: &mut Vec<PluginBundleEntry>,
     seen_keys: &mut BTreeSet<(String, String, String)>,
+    seen_bundles: &mut BTreeSet<String>,
     warnings: &mut Vec<String>,
 ) {
+    let manifest_meta = read_plugin_manifest_meta(install_dir);
+    let effective_version = plugin_version.or(manifest_meta.version);
+    let marketplace = manifest_meta.marketplace.or_else(|| {
+        plugin_id
+            .split_once('@')
+            .map(|(_, right)| right.trim().to_string())
+            .filter(|s| !s.is_empty())
+    });
+    let plugin_creator = manifest_meta
+        .author
+        .clone()
+        .unwrap_or_else(|| derive_plugin_creator(plugin_id));
+    let (counts_partial, assets) = collect_plugin_components(install_dir);
+
     let mut candidate_dirs = Vec::new();
     let skills_sub = install_dir.join("skills");
     if skills_sub.is_dir()
@@ -480,6 +623,15 @@ fn collect_skills_from_plugin_root(
     if install_dir.join("SKILL.md").is_file() {
         candidate_dirs.push(install_dir.to_path_buf());
     }
+
+    let skill_count = candidate_dirs.len();
+    let component_counts = PluginComponentCounts {
+        skills: skill_count,
+        ..counts_partial
+    };
+
+    let bundle_key = format!("{}:{}", runtime, plugin_id);
+    let mut skill_hashes: Vec<(String, String)> = Vec::new();
 
     for skill_dir in candidate_dirs {
         let skill_md = skill_dir.join("SKILL.md");
@@ -528,37 +680,77 @@ fn collect_skills_from_plugin_root(
             Err(_) => (Severity::Clean, 0, Vec::new()),
         };
 
-        let vault_hash = vault_hashes.get(slug.as_str());
-        let already_in_vault = vault_hash.is_some();
-        let vault_matches_hash = vault_hash.is_some_and(|vh| vh == &content_hash);
-
-        let manifest_author = read_plugin_manifest_author(install_dir);
         let creator = parsed
             .frontmatter
             .creator_hint()
-            .or_else(|| manifest_author.clone())
-            .unwrap_or_else(|| derive_plugin_creator(plugin_id));
+            .unwrap_or_else(|| plugin_creator.clone());
+        let declared_version = parsed
+            .frontmatter
+            .version_hint()
+            .or_else(|| effective_version.clone());
+
+        skill_hashes.push((slug.to_string(), content_hash.clone()));
 
         skills.push(PluginSkillEntry {
             runtime: runtime.to_string(),
             plugin_id: plugin_id.to_string(),
             plugin_name: plugin_name.to_string(),
-            plugin_version: plugin_version.clone(),
+            plugin_version: effective_version.clone(),
             creator,
+            marketplace: marketplace.clone(),
+            repository: manifest_meta.repository.clone(),
+            license: manifest_meta.license.clone(),
+            compatibility: manifest_meta.compatibility.clone(),
             enabled,
             skill_slug: slug.to_string(),
             display_name: parsed.frontmatter.name,
             description: parsed.frontmatter.description,
             description_chars: parsed.description_chars,
             body_tokens_est: parsed.body_tokens_est,
+            declared_version,
+            modified_at: file_modified_iso(&skill_md),
+            plugin_root: install_dir.to_string_lossy().to_string(),
             skill_dir: skill_dir.to_string_lossy().to_string(),
             skill_md_path: skill_md.to_string_lossy().to_string(),
             content_hash,
             risk_grade,
             findings_count,
             findings,
-            already_in_vault,
-            vault_matches_hash,
+        });
+    }
+
+    if seen_bundles.insert(bundle_key.clone()) {
+        use sha2::{Digest, Sha256};
+        skill_hashes.sort();
+        let mut hasher = Sha256::new();
+        for (sl, h) in &skill_hashes {
+            hasher.update(sl.as_bytes());
+            hasher.update(b"=");
+            hasher.update(h.as_bytes());
+            hasher.update(b"\n");
+        }
+        for rel in &assets {
+            hasher.update(rel.as_bytes());
+            hasher.update(b"\n");
+        }
+        let bundle_hash = format!("sha256:{:x}", hasher.finalize());
+        bundles.push(PluginBundleEntry {
+            key: bundle_key,
+            runtime: runtime.to_string(),
+            plugin_id: plugin_id.to_string(),
+            plugin_name: plugin_name.to_string(),
+            version: effective_version,
+            creator: plugin_creator,
+            marketplace,
+            repository: manifest_meta.repository,
+            license: manifest_meta.license,
+            compatibility: manifest_meta.compatibility,
+            enabled,
+            root_path: install_dir.to_string_lossy().to_string(),
+            content_hash: bundle_hash,
+            component_counts,
+            assets,
+            modified_at: file_modified_iso(install_dir),
         });
     }
 }
@@ -582,25 +774,162 @@ impl ManifestAuthorField {
     }
 }
 
+#[derive(Debug, Default)]
+struct PluginManifestMeta {
+    name: Option<String>,
+    version: Option<String>,
+    author: Option<String>,
+    marketplace: Option<String>,
+    repository: Option<String>,
+    license: Option<String>,
+    compatibility: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ManifestRepoField {
+    Str(String),
+    Obj { url: Option<String> },
+}
+
+impl ManifestRepoField {
+    fn as_url(&self) -> Option<String> {
+        match self {
+            Self::Str(s) => {
+                let t = s.trim();
+                (!t.is_empty()).then(|| t.to_string())
+            }
+            Self::Obj { url } => url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct PluginManifestJson {
     name: Option<String>,
     version: Option<String>,
     author: Option<ManifestAuthorField>,
+    publisher: Option<ManifestAuthorField>,
+    marketplace: Option<String>,
+    repository: Option<ManifestRepoField>,
+    homepage: Option<String>,
+    license: Option<String>,
+    compatibility: Option<String>,
 }
 
-fn read_plugin_manifest_author(dir: &Path) -> Option<String> {
-    for rel in [".claude-plugin/plugin.json", "plugin.json"] {
+fn read_plugin_manifest_meta(dir: &Path) -> PluginManifestMeta {
+    for rel in [
+        ".claude-plugin/plugin.json",
+        ".codex-plugin/plugin.json",
+        ".cursor-plugin/plugin.json",
+        "gemini-extension.json",
+        "plugin.json",
+    ] {
         let p = dir.join(rel);
         if p.is_file()
             && let Ok(raw) = std::fs::read_to_string(&p)
             && let Ok(m) = serde_json::from_str::<PluginManifestJson>(&raw)
-            && let Some(author) = m.author.and_then(|a| a.as_name())
         {
-            return Some(author);
+            return PluginManifestMeta {
+                name: m.name,
+                version: m.version,
+                author: m
+                    .author
+                    .and_then(|a| a.as_name())
+                    .or_else(|| m.publisher.and_then(|a| a.as_name())),
+                marketplace: m.marketplace,
+                repository: m.repository.and_then(|r| r.as_url()).or(m.homepage),
+                license: m.license,
+                compatibility: m.compatibility,
+            };
         }
     }
-    None
+    PluginManifestMeta::default()
+}
+
+fn collect_plugin_components(install_dir: &Path) -> (PluginComponentCounts, Vec<String>) {
+    let mut counts = PluginComponentCounts::default();
+    let mut assets = Vec::new();
+
+    for manifest_rel in [
+        ".claude-plugin/plugin.json",
+        ".codex-plugin/plugin.json",
+        ".cursor-plugin/plugin.json",
+        "gemini-extension.json",
+        "plugin.json",
+    ] {
+        if install_dir.join(manifest_rel).is_file() {
+            assets.push(manifest_rel.to_string());
+        }
+    }
+
+    for mcp_rel in [".mcp.json", "mcp.json"] {
+        let abs = install_dir.join(mcp_rel);
+        if abs.is_file() {
+            assets.push(mcp_rel.to_string());
+            if let Ok(raw) = std::fs::read_to_string(&abs)
+                && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
+                && let Some(obj) = v
+                    .get("mcpServers")
+                    .and_then(|m| m.as_object())
+                    .or_else(|| v.as_object())
+            {
+                counts.mcp_servers += obj.len();
+            } else {
+                counts.mcp_servers += 1;
+            }
+        }
+    }
+
+    for (sub_name, kind) in [
+        ("hooks", "hooks"),
+        ("scripts", "scripts"),
+        ("agents", "agents"),
+    ] {
+        let sub_dir = install_dir.join(sub_name);
+        if sub_dir.is_dir()
+            && let Ok(files) = collect_regular_files_sorted(&sub_dir)
+        {
+            for (rel, abs) in files {
+                let full_rel = format!("{}/{}", sub_name, rel);
+                if assets.len() < 200 {
+                    assets.push(full_rel.clone());
+                }
+                match kind {
+                    "scripts" => counts.scripts += 1,
+                    "agents" => {
+                        if rel.to_ascii_lowercase().ends_with(".md") {
+                            counts.agents += 1;
+                        }
+                    }
+                    "hooks" => {
+                        if rel.eq_ignore_ascii_case("hooks.json") {
+                            if let Ok(raw) = std::fs::read_to_string(&abs)
+                                && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
+                                && let Some(obj) = v
+                                    .get("hooks")
+                                    .and_then(|h| h.as_object())
+                                    .or_else(|| v.as_object())
+                            {
+                                counts.hooks += obj.len();
+                            } else {
+                                counts.hooks += 1;
+                            }
+                        } else {
+                            counts.hooks += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    (counts, assets)
 }
 
 fn derive_plugin_creator(plugin_id: &str) -> String {
@@ -623,34 +952,6 @@ fn derive_plugin_creator(plugin_id: &str) -> String {
         }
     }
     "Community Plugin".into()
-}
-
-fn read_plugin_manifest(dir: &Path) -> Option<(String, Option<String>)> {
-    for rel in [".claude-plugin/plugin.json", "plugin.json"] {
-        let p = dir.join(rel);
-        if p.is_file()
-            && let Ok(raw) = std::fs::read_to_string(&p)
-            && let Ok(m) = serde_json::from_str::<PluginManifestJson>(&raw)
-            && let Some(name) = m.name
-        {
-            return Some((name, m.version));
-        }
-    }
-    None
-}
-
-fn read_plugin_manifest_version(dir: &Path) -> Option<String> {
-    for rel in [".claude-plugin/plugin.json", "plugin.json"] {
-        let p = dir.join(rel);
-        if p.is_file()
-            && let Ok(raw) = std::fs::read_to_string(&p)
-            && let Ok(m) = serde_json::from_str::<PluginManifestJson>(&raw)
-            && m.version.is_some()
-        {
-            return m.version;
-        }
-    }
-    None
 }
 
 fn find_files_named(root: &Path, target_name: &str, max_depth: usize) -> Vec<PathBuf> {
@@ -784,17 +1085,70 @@ mod tests {
         )
         .unwrap();
 
+        // 5. Codex + Cursor plugin fixtures with hooks + .mcp.json + scripts
+        let codex_plugins = tmp.path().join("DotCodexPlugins");
+        std::fs::create_dir_all(codex_plugins.join("sec-tools/.codex-plugin")).unwrap();
+        std::fs::write(
+            codex_plugins.join("sec-tools/.codex-plugin/plugin.json"),
+            r#"{"name": "sec-tools", "version": "2.1.0", "author": "OpenAI Sec", "license": "Apache-2.0"}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(codex_plugins.join("sec-tools/skills/audit")).unwrap();
+        std::fs::write(
+            codex_plugins.join("sec-tools/skills/audit/SKILL.md"),
+            "---\nname: audit\ndescription: Audit code\n---\n# Audit\n",
+        )
+        .unwrap();
+        std::fs::write(
+            codex_plugins.join("sec-tools/.mcp.json"),
+            r#"{"mcpServers": {"scanner": {"command": "sec"}}}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(codex_plugins.join("sec-tools/hooks")).unwrap();
+        std::fs::write(
+            codex_plugins.join("sec-tools/hooks/hooks.json"),
+            r#"{"hooks": {"PreToolUse": []}}"#,
+        )
+        .unwrap();
+
+        let cursor_plugins = tmp.path().join("DotCursorPlugins");
+        std::fs::create_dir_all(cursor_plugins.join("ui-helper/.cursor-plugin")).unwrap();
+        std::fs::write(
+            cursor_plugins.join("ui-helper/.cursor-plugin/plugin.json"),
+            r#"{"name": "ui-helper", "version": "0.4.0", "publisher": "Cursor Team"}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(cursor_plugins.join("ui-helper/skills/layout-fix")).unwrap();
+        std::fs::write(
+            cursor_plugins.join("ui-helper/skills/layout-fix/SKILL.md"),
+            "---\nname: layout-fix\ndescription: Fix CSS layouts\n---\n# Layout\n",
+        )
+        .unwrap();
+
         let roots = PluginRoots {
             claude_desktop_dir: Some(cd_root),
             claude_code_dir: Some(cc_root),
             antigravity_plugin_dirs: vec![ag_plugins],
             antigravity_builtin_dirs: vec![ag_builtin],
+            codex_plugin_dirs: vec![codex_plugins],
+            cursor_plugin_dirs: vec![cursor_plugins],
         };
 
         let result = scan_plugin_skills_with_roots(&db, &layout, &roots).unwrap();
-        assert_eq!(result.plugin_count, 4);
-        assert_eq!(result.skills.len(), 4);
-        assert_eq!(result.enabled_skill_count, 3); // llm-council + kanban + agy-customizations (unslop disabled)
+        assert_eq!(result.plugin_count, 6);
+        assert_eq!(result.skills.len(), 6);
+        assert_eq!(result.enabled_skill_count, 5); // unslop disabled
+        assert_eq!(db.list_plugins().unwrap().len(), 6);
+
+        let audit = result.skills.iter().find(|s| s.skill_slug == "audit").unwrap();
+        assert_eq!(audit.runtime, "codex");
+        assert_eq!(audit.creator, "OpenAI Sec");
+        assert_eq!(audit.license.as_deref(), Some("Apache-2.0"));
+
+        let sec_bundle = result.bundles.iter().find(|b| b.plugin_name == "sec-tools").unwrap();
+        assert_eq!(sec_bundle.component_counts.skills, 1);
+        assert_eq!(sec_bundle.component_counts.mcp_servers, 1);
+        assert_eq!(sec_bundle.component_counts.hooks, 1);
 
         let unslop = result.skills.iter().find(|s| s.skill_slug == "unslop").unwrap();
         assert_eq!(unslop.runtime, "claude-code");

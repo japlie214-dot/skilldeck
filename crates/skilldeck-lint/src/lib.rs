@@ -1,6 +1,7 @@
 pub mod linter;
 pub mod rules;
 pub mod sanitize;
+pub mod sarif;
 pub mod scanner;
 
 pub use linter::{
@@ -9,6 +10,11 @@ pub use linter::{
 };
 pub use rules::{CompiledRule, RuleEngine, RuleScope, Severity, classify_rel_path};
 pub use sanitize::sanitize_terminal_text;
+pub use sarif::{
+    HOOKS_RULES_YAML, NormalizedFinding, canonicalize_category, deduplicate_findings,
+    extract_sarif_execution_errors, normalize_builtin_findings, normalize_sarif_path,
+    parse_sarif_json,
+};
 pub use scanner::{
     ScanReport, SecurityFinding, classify_allowed_tools, compute_finding_fingerprint,
     scan_skill_dir,

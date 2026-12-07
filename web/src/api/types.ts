@@ -1,20 +1,13 @@
-export type DriftState =
-  | 'synced'
-  | 'pending'
-  | 'vault_ahead'
-  | 'target_modified'
-  | 'conflict'
-  | 'missing';
-
 export type RiskGrade = 'clean' | 'low' | 'medium' | 'high' | 'critical';
 export type LintStatus = 'clean' | 'warn' | 'error';
+export type SecurityVerdict = 'APPROVE' | 'CAUTION' | 'REJECT';
 
 export interface HealthResponse {
   version: string;
   home: string;
   db_status: string;
   quarantine_count: number;
-  skills_count: number;
+  legacy_vault_present: boolean;
   bound_port: number;
 }
 
@@ -47,68 +40,6 @@ export interface TargetInfo {
   detected: boolean;
   detection_source: string;
   budget: TargetBudgetStatus;
-}
-
-export interface SkillRecord {
-  slug: string;
-  display_name: string;
-  description: string;
-  description_chars: number;
-  body_tokens_est: number;
-  frontmatter_json: string;
-  has_scripts: boolean;
-  has_openai_yaml: boolean;
-  source_type: string;
-  source_locator: string | null;
-  source_url: string | null;
-  source_ref: string | null;
-  source_commit: string | null;
-  source_skill_path: string | null;
-  vault_hash: string;
-  lint_status: LintStatus;
-  risk_grade: RiskGrade;
-  created_at: string;
-  updated_at: string;
-}
-
-export interface ProjectionRecord {
-  id: string;
-  skill_slug: string;
-  target_id: string;
-  scope: 'global' | 'project';
-  project_id: string | null;
-  enabled: boolean;
-  sync_mode: 'copy' | 'symlink' | 'codex_config';
-  git_exclude: boolean;
-  last_synced_hash: string | null;
-  live_hash: string | null;
-  drift_state: DriftState;
-  last_synced_at: string | null;
-}
-
-export interface MatrixSkillRow {
-  skill: SkillRecord;
-  creator: string;
-  projections: Record<string, ProjectionRecord>;
-  overlap_warnings: string[];
-}
-
-export interface TriggerOverlap {
-  skill_a: string;
-  skill_b: string;
-  similarity: number;
-  shared_terms: string[];
-  shared_targets: string[];
-}
-
-export interface MatrixResponse {
-  scope: 'global' | 'project';
-  project_id: string | null;
-  targets: TargetInfo[];
-  rows: MatrixSkillRow[];
-  pending_count: number;
-  conflict_count: number;
-  trigger_overlaps: TriggerOverlap[];
 }
 
 export interface SkillFrontmatter {
@@ -159,26 +90,17 @@ export interface ScanBaselineRecord {
   accepted_at: string;
 }
 
-export interface ProjectionWithPath extends ProjectionRecord {
-  resolved_path: string;
-  target_label: string;
+export interface TriggerOverlap {
+  skill_a: string;
+  skill_b: string;
+  similarity: number;
+  shared_terms: string[];
+  shared_targets: string[];
 }
 
 export interface SkillFileEntry {
   rel_path: string;
   size_bytes: number;
-}
-
-export interface SkillDetailResponse {
-  skill: SkillRecord;
-  frontmatter: SkillFrontmatter;
-  body_markdown: string;
-  files: SkillFileEntry[];
-  projections: ProjectionWithPath[];
-  scan_report: ScanReport;
-  lint_issues: LintIssue[];
-  baselines: ScanBaselineRecord[];
-  trigger_overlaps: TriggerOverlap[];
 }
 
 export interface DiffLine {
@@ -217,6 +139,10 @@ export interface QuarantineItemRecord {
   risk_grade: RiskGrade;
   replaces_slug: string | null;
   created_at: string;
+  input_kind?: string | null;
+  expires_at?: string | null;
+  latest_scan_run_id?: string | null;
+  size_bytes?: number | null;
 }
 
 export interface QuarantineDetail {
@@ -240,135 +166,101 @@ export type IngestOutcome =
   | { kind: 'staged'; items: QuarantineDetail[] }
   | { kind: 'needs_selection'; staging_id: string; candidates: DiscoveredSkillCandidate[] };
 
-export interface SyncBlockedItem {
-  projection_id: string;
-  skill_slug: string;
-  target_id: string;
-  scope: string;
-  drift_state: string;
-  reason: string;
-}
-
-export interface SyncSummary {
-  dry_run: boolean;
-  pushed: number;
-  removed: number;
-  unchanged: number;
-  blocked_conflicts: SyncBlockedItem[];
-  warnings: string[];
-}
-
-export interface ReconcileSummary {
-  checked: number;
-  synced: number;
-  pending: number;
-  vault_ahead: number;
-  target_modified: number;
-  conflict: number;
-  missing: number;
-}
-
 export interface ProjectSummary {
   id: string;
   name: string;
   display_path: string;
   norm_path: string;
   git_common_dir: string | null;
-  active_profile_id: string | null;
   created_at: string;
-  committed_count: number;
-  git_excluded_count: number;
   is_worktree: boolean;
 }
 
-export interface ProfileRecord {
-  id: string;
-  name: string;
-  description: string;
-  created_at: string;
-  updated_at: string;
-  skill_slugs: string[];
-}
-
-export interface ApplyProfilePreview {
-  dry_run: boolean;
-  profile_name: string;
-  to_enable: string[];
-  to_disable: string[];
-}
-
-export interface DiscoveredInstance {
+export interface IndependentSkillEntry {
   target_id: string;
   target_label: string;
+  harnesses: string[];
   scope: string;
   project_id: string | null;
   folder_name: string;
-  path: string;
-  hash: string;
+  slug: string;
   display_name: string;
   description: string;
   description_chars: number;
   body_tokens_est: number;
   creator: string;
+  declared_version: string | null;
+  modified_at: string | null;
+  path: string;
+  content_hash: string;
   risk_grade: RiskGrade;
+  findings_count: number;
   findings: SecurityFinding[];
   warnings: Array<{ code: string; message: string }>;
 }
 
-export interface AdoptReadyGroup {
-  slug: string;
-  canonical_hash: string;
-  instances: DiscoveredInstance[];
-  already_in_vault: boolean;
-  overlap_warnings: string[];
-}
-
-export interface AdoptConflictGroup {
-  slug: string;
-  instances: DiscoveredInstance[];
-  diffs: DirectoryDiff[];
-  overlap_warnings: string[];
-}
-
-export interface AdoptScanResult {
-  ready: AdoptReadyGroup[];
-  conflicts: AdoptConflictGroup[];
+export interface IndependentDiscoveryResult {
+  skills: IndependentSkillEntry[];
   skipped_invalid: string[];
 }
 
-export interface ActivityRecord {
-  id: number;
-  action: string;
-  skill_slug: string | null;
-  target_id: string | null;
-  summary: string;
-  created_at: string;
+export interface PluginComponentCounts {
+  skills: number;
+  hooks: number;
+  mcp_servers: number;
+  agents: number;
+  scripts: number;
+}
+
+export interface PluginBundleEntry {
+  key: string;
+  runtime: string;
+  plugin_id: string;
+  plugin_name: string;
+  version: string | null;
+  creator: string;
+  marketplace: string | null;
+  repository: string | null;
+  license: string | null;
+  compatibility: string | null;
+  enabled: boolean;
+  root_path: string;
+  content_hash: string;
+  component_counts: PluginComponentCounts;
+  assets: string[];
+  modified_at: string | null;
 }
 
 export interface PluginSkillEntry {
-  runtime: 'claude-desktop' | 'claude-code' | 'antigravity' | string;
+  runtime: 'claude-desktop' | 'claude-code' | 'antigravity' | 'codex' | 'cursor' | string;
   plugin_id: string;
   plugin_name: string;
   plugin_version: string | null;
   creator: string;
+  marketplace?: string | null;
+  repository?: string | null;
+  license?: string | null;
+  compatibility?: string | null;
   enabled: boolean;
   skill_slug: string;
   display_name: string;
   description: string;
   description_chars: number;
   body_tokens_est: number;
+  declared_version?: string | null;
+  modified_at?: string | null;
+  plugin_root?: string;
   skill_dir: string;
   skill_md_path: string;
   content_hash: string;
   risk_grade: RiskGrade;
   findings_count: number;
   findings: SecurityFinding[];
-  already_in_vault: boolean;
-  vault_matches_hash: boolean;
 }
 
 export interface PluginDiscoveryResult {
   skills: PluginSkillEntry[];
+  bundles: PluginBundleEntry[];
   plugin_count: number;
   enabled_skill_count: number;
   total_description_chars: number;
@@ -391,9 +283,153 @@ export interface PathInspectResponse {
   description_chars: number;
   body_tokens_est: number;
   creator: string;
+  declared_version: string | null;
   files: SkillFileEntry[];
   scan_report: ScanReport;
   lint_issues: LintIssue[];
+}
+
+export interface ScanRunRecord {
+  id: string;
+  target_kind: string;
+  target_ref: string;
+  content_hash: string;
+  engines_used_json: string;
+  llm_mode: string;
+  llm_provider: string | null;
+  llm_model: string | null;
+  llm_effort: string | null;
+  verdict: SecurityVerdict;
+  risk_score: number;
+  summary: string;
+  llm_details_json: string;
+  created_at: string;
+}
+
+export interface ToolVersionRecord {
+  tool_id: string;
+  installed_version: string | null;
+  latest_version: string | null;
+  binary_path: string | null;
+  last_checked_at: string | null;
+  status: string;
+}
+
+export interface ToolRuntimeInfo extends ToolVersionRecord {
+  display_name: string;
+  role: string;
+  rules_present: boolean;
+  policy_note: string | null;
+}
+
+export interface ToolsOverview {
+  tools: ToolRuntimeInfo[];
+  tools_dir: string;
+  check_stale: boolean;
+  docker_available: boolean;
+}
+
+export interface LlmConfig {
+  mode: 'off' | 'cli' | 'api' | string;
+  cli_harness: 'cc' | 'agy' | 'codex' | string;
+  api_provider: string;
+  model: string | null;
+  reasoning_effort: 'low' | 'medium' | 'high' | string;
+}
+
+export interface CliHarnessStatus {
+  id: string;
+  label: string;
+  installed: boolean;
+  binary_path: string | null;
+  isolation_level: 'full' | 'prompt_only' | 'partial' | string;
+  isolation_badge: string;
+  isolation_note: string;
+  recommended_models: string[];
+}
+
+export interface ApiProviderOption {
+  id: string;
+  label: string;
+  env_hint: string;
+  key_present: boolean;
+  recommended_models: string[];
+}
+
+export interface LlmSettingsResponse {
+  config: LlmConfig;
+  cli_harnesses: CliHarnessStatus[];
+  api_providers: ApiProviderOption[];
+}
+
+export interface ScanFindingRecord {
+  id: string;
+  scan_run_id: string;
+  engine: string;
+  rule_id: string;
+  category: string;
+  severity: RiskGrade;
+  file_path: string;
+  start_line: number;
+  message: string;
+  fingerprint: string;
+}
+
+export interface ScanRunWithFindings extends ScanRunRecord {
+  findings: ScanFindingRecord[];
+}
+
+export interface SecurityOverviewResponse {
+  tools: ToolsOverview;
+  llm: LlmConfig;
+  cli_harnesses: CliHarnessStatus[];
+  api_providers: ApiProviderOption[];
+  scan_runs: ScanRunWithFindings[];
+}
+
+export interface NormalizedFinding {
+  id: string;
+  engines: string[];
+  engine_display: string;
+  rule_id: string;
+  category: string;
+  severity: RiskGrade;
+  file_path: string;
+  start_line: number;
+  message: string;
+  fingerprint: string;
+}
+
+export interface EngineRunStatus {
+  engine: string;
+  status: string;
+  findings_count: number;
+  note: string | null;
+}
+
+export interface LlmVerdictReport {
+  mode: string;
+  provider_or_harness: string;
+  model: string | null;
+  effort: string;
+  verdict: SecurityVerdict;
+  summary: string;
+  confirmed_risks: string[];
+  likely_false_positives: string[];
+  missed_risks: string[];
+  isolation_badge: string;
+  cli_sanitized: boolean;
+  warnings: string[];
+}
+
+export interface FullSecurityScanResponse {
+  run: ScanRunRecord;
+  target_shape: 'markdown_only' | 'independent_with_code' | 'full_plugin_or_repo' | string;
+  engine_statuses: EngineRunStatus[];
+  findings: NormalizedFinding[];
+  warnings: string[];
+  llm_report: LlmVerdictReport | null;
+  llm_error: string | null;
 }
 
 export interface WorkbenchSnapshot {
@@ -404,13 +440,16 @@ export interface WorkbenchSnapshot {
   refreshing: boolean;
   refresh_error: string | null;
   health: HealthResponse;
-  matrix: MatrixResponse;
-  adopt_scan: AdoptScanResult;
+  targets: TargetInfo[];
+  independent: IndependentDiscoveryResult;
   plugins: PluginDiscoveryResult;
   quarantine: QuarantineItemRecord[];
   projects: ProjectSummary[];
-  profiles: ProfileRecord[];
   groups: SkillGroupRecord[];
+  trigger_overlaps: TriggerOverlap[];
+  scan_runs: ScanRunRecord[];
+  tool_versions: ToolVersionRecord[];
+  llm_config: LlmConfig;
 }
 
 export interface WorkbenchRefreshResponse {

@@ -5,7 +5,8 @@ import {
   normalizeWorkbenchRows,
 } from '../src/api/grouping.ts';
 import type {
-  MatrixSkillRow,
+  IndependentSkillEntry,
+  PluginBundleEntry,
   PluginSkillEntry,
   SkillGroupRecord,
   WorkbenchSnapshot,
@@ -24,70 +25,101 @@ function makePlugin(overrides: Partial<PluginSkillEntry>): PluginSkillEntry {
     description: 'Central Kanban workflow',
     description_chars: 24,
     body_tokens_est: 200,
-    skill_dir: 'C:/plugins/antigravity/kanban',
-    skill_md_path: 'C:/plugins/antigravity/kanban/SKILL.md',
+    declared_version: '1.0.0',
+    plugin_root: 'C:/plugins/antigravity/kanban-board',
+    skill_dir: 'C:/plugins/antigravity/kanban-board/skills/kanban',
+    skill_md_path: 'C:/plugins/antigravity/kanban-board/skills/kanban/SKILL.md',
     content_hash: 'sha256:aaaa1111',
     risk_grade: 'clean',
     findings_count: 0,
     findings: [],
-    already_in_vault: false,
-    vault_matches_hash: false,
     ...overrides,
   };
 }
 
 function makeSnapshot(opts: {
-  vaultRows?: MatrixSkillRow[];
+  independentSkills?: IndependentSkillEntry[];
   pluginSkills?: PluginSkillEntry[];
+  bundles?: PluginBundleEntry[];
   groups?: SkillGroupRecord[];
 }): WorkbenchSnapshot {
   return {
     health: {
-      version: '0.5.2',
+      version: '0.6.0',
       home: 'C:\\Users\\test\\.skilldeck',
       db_status: 'ok',
       quarantine_count: 0,
-      skills_count: opts.vaultRows?.length ?? 0,
+      legacy_vault_present: false,
       bound_port: 3847,
     },
-    matrix: {
-      scope: 'global',
-      project_id: null,
-      targets: [],
-      rows: opts.vaultRows ?? [],
-      pending_count: 0,
-      conflict_count: 0,
-      trigger_overlaps: [],
-    },
-    adopt_scan: {
-      ready: [],
-      conflicts: [],
-      total_unmanaged_instances: 0,
+    scope: 'global',
+    project_id: null,
+    targets: [],
+    independent: {
+      skills: opts.independentSkills ?? [],
+      skipped_invalid: [],
     },
     quarantine: [],
     plugins: {
-      scanned_at: '2026-12-05T11:00:00Z',
-      runtimes: [],
       skills: opts.pluginSkills ?? [],
+      bundles: opts.bundles ?? [],
+      plugin_count: opts.bundles?.length ?? 0,
+      enabled_skill_count: opts.pluginSkills?.filter((p) => p.enabled).length ?? 0,
+      total_description_chars: 0,
+      scanned_sources: [],
+      warnings: [],
     },
     projects: [],
-    profiles: [],
-    activity: [],
     groups: opts.groups ?? [],
+    trigger_overlaps: [],
+    scan_runs: [],
+    tool_versions: [],
+    llm_config: {
+      mode: 'off',
+      cli_harness: 'cc',
+      api_provider: 'openai_compatible',
+      model: null,
+      reasoning_effort: 'medium',
+    },
     cached_at: '2026-12-05T11:00:00Z',
     refreshing: false,
     from_cache: true,
+    refresh_error: null,
   };
 }
 
-test('merges multi-runtime plugins sharing both slug and creator while preserving target cells and divergence', () => {
+test('merges multi-runtime plugins sharing both slug and creator while classifying Version Drift vs Content Diff', () => {
+  const bundles: PluginBundleEntry[] = [
+    {
+      key: 'antigravity:kanban-board',
+      runtime: 'antigravity',
+      plugin_id: 'kanban-board',
+      plugin_name: 'kanban-board',
+      version: '1.0.3',
+      creator: 'kanbanBoard',
+      marketplace: 'local',
+      repository: null,
+      license: 'MIT',
+      compatibility: null,
+      enabled: true,
+      root_path: 'C:/agy/kanban-board',
+      content_hash: 'sha256:bundle1',
+      component_counts: { skills: 2, hooks: 1, mcp_servers: 1, agents: 1, scripts: 0 },
+      assets: ['skills/kanban/SKILL.md', 'hooks/hooks.json', '.mcp.json'],
+      modified_at: null,
+    },
+  ];
+
   const snapshot = makeSnapshot({
+    bundles,
     pluginSkills: [
       makePlugin({
         runtime: 'antigravity',
         plugin_id: 'kanban-board',
         creator: 'kanbanBoard',
         skill_slug: 'kanban',
+        declared_version: '1.0.3',
+        plugin_version: '1.0.3',
         content_hash: 'sha256:71b13ef4',
         risk_grade: 'low',
         skill_dir: 'C:/agy/kanban',
@@ -97,6 +129,8 @@ test('merges multi-runtime plugins sharing both slug and creator while preservin
         plugin_id: 'kanban-board@My Uploads',
         creator: 'kanbanBoard',
         skill_slug: 'kanban',
+        declared_version: '1.0.1',
+        plugin_version: '1.0.1',
         content_hash: 'sha256:95eca8f2',
         risk_grade: 'medium',
         findings_count: 1,
@@ -121,14 +155,16 @@ test('merges multi-runtime plugins sharing both slug and creator while preservin
         plugin_id: 'kanban-board',
         creator: 'kanbanBoard',
         skill_slug: 'project-identity',
-        content_hash: 'sha256:ff5a15a0',
+        declared_version: '1.0.3',
+        content_hash: 'sha256:aaaabbbb',
       }),
       makePlugin({
         runtime: 'claude-desktop',
         plugin_id: 'kanban-board@My Uploads',
         creator: 'kanbanBoard',
         skill_slug: 'project-identity',
-        content_hash: 'sha256:ff5a15a0',
+        declared_version: '1.0.3',
+        content_hash: 'sha256:ccccdddd',
       }),
     ],
     groups: [
@@ -142,72 +178,56 @@ test('merges multi-runtime plugins sharing both slug and creator while preservin
   });
 
   const rows = normalizeWorkbenchRows(snapshot);
-
-  // kanban (antigravity + claude-desktop) -> 1 row
-  // project-identity (antigravity + claude-desktop) -> 1 row (same creator, different slug!)
   assert.equal(rows.length, 2);
 
   const kanban = rows.find((r) => r.slug === 'kanban');
   const identity = rows.find((r) => r.slug === 'project-identity');
-  assert.ok(kanban, 'expected merged kanban row');
-  assert.ok(identity, 'expected separate project-identity row');
+  assert.ok(kanban);
+  assert.ok(identity);
 
   assert.equal(kanban.copyCount, 2);
-  assert.equal(kanban.hasHashDivergence, true);
+  assert.equal(kanban.hasVersionDrift, true);
+  assert.equal(kanban.hasHashDivergence, false); // different declared version classifies as Version Drift
   assert.equal(kanban.riskGrade, 'medium');
-  assert.equal(kanban.findings.length, 1);
   assert.equal(kanban.runtimeLabel, 'Antigravity, Claude Desktop');
-  assert.equal(kanban.targetCells.antigravity?.staticLabel, 'plugin');
-  assert.equal(kanban.targetCells.claude?.staticLabel, 'plugin');
-  assert.equal(kanban.pluginEntries.length, 2);
+  assert.equal(kanban.targetCells.antigravity?.staticLabel, 'v1.0.3');
+  assert.equal(kanban.targetCells.claude?.staticLabel, 'v1.0.1');
   assert.equal(kanban.customGroup, 'Workflows');
-  assert.equal(kanban.customColorHex, '#10b981');
 
+  // Same declared version (1.0.3), different SHA-256 -> Content Diff
   assert.equal(identity.copyCount, 2);
-  assert.equal(identity.hasHashDivergence, false);
+  assert.equal(identity.hasVersionDrift, false);
+  assert.equal(identity.hasHashDivergence, true);
+
+  // Group by Plugin mode carries pluginBundle metadata on bucket
+  const pluginBuckets = groupUnifiedRows(rows, 'plugin');
+  assert.equal(pluginBuckets.length, 1);
+  assert.equal(pluginBuckets[0]?.label, 'kanban-board');
+  assert.equal(pluginBuckets[0]?.pluginBundle?.component_counts.mcp_servers, 1);
 });
 
 test('keeps rows with same slug but different creator separate (negative collision test)', () => {
-  const vaultWatch: MatrixSkillRow = {
-    skill: {
-      slug: 'watch',
-      display_name: 'watch',
-      description: 'Watch a video',
-      description_chars: 13,
-      body_tokens_est: 900,
-      frontmatter_json: '{}',
-      has_scripts: true,
-      has_openai_yaml: false,
-      source_type: 'local',
-      source_locator: null,
-      source_url: null,
-      source_ref: null,
-      source_commit: null,
-      source_skill_path: null,
-      vault_hash: 'sha256:8e91122f',
-      lint_status: 'clean',
-      risk_grade: 'high',
-      created_at: '2026-12-05T10:00:00Z',
-      updated_at: '2026-12-05T10:00:00Z',
-    },
+  const localWatch: IndependentSkillEntry = {
+    target_id: 'antigravity',
+    target_label: 'Antigravity',
+    harnesses: ['antigravity-cli'],
+    scope: 'global',
+    project_id: null,
+    folder_name: 'watch',
+    slug: 'watch',
+    display_name: 'watch',
+    description: 'Watch a video',
+    description_chars: 13,
+    body_tokens_est: 900,
     creator: 'You (Local)',
-    projections: {
-      antigravity: {
-        id: 'p1',
-        skill_slug: 'watch',
-        target_id: 'antigravity',
-        scope: 'global',
-        project_id: null,
-        enabled: true,
-        sync_mode: 'copy',
-        git_exclude: false,
-        last_synced_hash: 'sha256:8e91122f',
-        live_hash: 'sha256:8e91122f',
-        drift_state: 'synced',
-        last_synced_at: '2026-12-05T10:00:00Z',
-      },
-    },
-    overlap_warnings: [],
+    declared_version: '0.3.2',
+    modified_at: null,
+    path: 'C:/agy/skills/watch',
+    content_hash: 'sha256:8e91122f',
+    risk_grade: 'high',
+    findings_count: 0,
+    findings: [],
+    warnings: [],
   };
 
   const pluginWatch = makePlugin({
@@ -221,7 +241,7 @@ test('keeps rows with same slug but different creator separate (negative collisi
 
   const rows = normalizeWorkbenchRows(
     makeSnapshot({
-      vaultRows: [vaultWatch],
+      independentSkills: [localWatch],
       pluginSkills: [pluginWatch],
     }),
   );
@@ -230,81 +250,8 @@ test('keeps rows with same slug but different creator separate (negative collisi
   assert.deepEqual(
     rows.map((r) => ({ slug: r.slug, creator: r.creator, kind: r.kind })),
     [
-      { slug: 'watch', creator: 'You (Local)', kind: 'vault' },
+      { slug: 'watch', creator: 'You (Local)', kind: 'local' },
       { slug: 'watch', creator: 'Bradley Bonanno', kind: 'plugin' },
     ],
   );
-});
-
-test('merges Vault + Plugin when both slug and normalized creator match and preserves interactive cells', () => {
-  const vaultDeck: MatrixSkillRow = {
-    skill: {
-      slug: 'deck',
-      display_name: 'deck',
-      description: 'Slide deck builder',
-      description_chars: 18,
-      body_tokens_est: 400,
-      frontmatter_json: '{}',
-      has_scripts: false,
-      has_openai_yaml: false,
-      source_type: 'local',
-      source_locator: null,
-      source_url: null,
-      source_ref: null,
-      source_commit: null,
-      source_skill_path: null,
-      vault_hash: 'sha256:11112222',
-      lint_status: 'clean',
-      risk_grade: 'clean',
-      created_at: '2026-12-05T10:00:00Z',
-      updated_at: '2026-12-05T10:00:00Z',
-    },
-    creator: 'Alice',
-    projections: {
-      claude: {
-        id: 'p-claude',
-        skill_slug: 'deck',
-        target_id: 'claude',
-        scope: 'global',
-        project_id: null,
-        enabled: true,
-        sync_mode: 'copy',
-        git_exclude: false,
-        last_synced_hash: 'sha256:11112222',
-        live_hash: 'sha256:11112222',
-        drift_state: 'synced',
-        last_synced_at: '2026-12-05T10:00:00Z',
-      },
-    },
-    overlap_warnings: [],
-  };
-
-  const pluginDeck = makePlugin({
-    runtime: 'claude-desktop',
-    plugin_id: 'deckanim',
-    creator: ' alice ',
-    skill_slug: 'deck',
-    content_hash: 'sha256:11112222',
-    vault_matches_hash: true,
-    already_in_vault: true,
-  });
-
-  const rows = normalizeWorkbenchRows(
-    makeSnapshot({
-      vaultRows: [vaultDeck],
-      pluginSkills: [pluginDeck],
-    }),
-  );
-
-  assert.equal(rows.length, 1);
-  const [merged] = rows;
-  assert.equal(merged.itemKey, 'vault:deck');
-  assert.equal(merged.originLabel, 'In Vault + Plugin');
-  assert.equal(merged.targetCells.claude.interactive, true);
-  assert.equal(merged.targetCells.claude.coLocatedLabel, 'plugin');
-  assert.equal(merged.copyCount, 2);
-  assert.equal(merged.hasHashDivergence, false);
-
-  const buckets = groupUnifiedRows(rows, 'runtime');
-  assert.equal(buckets[0]?.label, 'Managed Vault, Claude Desktop');
 });

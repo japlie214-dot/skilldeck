@@ -8,28 +8,28 @@ use axum::{
     routing::{delete, get, post, put},
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::process::Command;
 
 use skilldeck_core::{
-    LockEntry, ProfileRecord, ProjectRecord, ProjectionRecord, ResolvedTarget, ScanBaselineRecord,
-    SkillError, SkillFrontmatter, SkillGroupRecord, SkillLockfile, SkillRecord, SkillSlug,
-    new_uuid_v7, normalize_path_key, now_rfc3339, parse_skill_md, serialize_skill_md,
+    LlmConfig, ProjectRecord, QuarantineEntryRecord, ResolvedTarget, ScanBaselineRecord,
+    ScanFindingRecord, ScanRunRecord, SkillError, SkillFrontmatter, SkillGroupRecord, SkillSlug,
+    ToolVersionRecord, new_uuid_v7, normalize_path_key, now_rfc3339, parse_skill_md,
     validate_single_segment_id, validate_skill_rel_path,
 };
 use skilldeck_lint::{
     LintIssue, RuleEngine, ScanReport, TargetBudgetStatus, TriggerOverlap, compute_target_budgets,
-    detect_trigger_overlaps, lint_single_skill, lint_status_from_issues, scan_skill_dir,
+    detect_trigger_overlaps, lint_single_skill, scan_skill_dir,
 };
 use skilldeck_sync::{
-    AdoptApplyResult, AdoptScanResult, AdoptSelection, BaselineAcceptance, DirectoryDiff,
-    IngestOutcome, IngestRequest, PluginDiscoveryResult, QuarantineDetail, ReconcileSummary,
-    ResolveAction, SyncSummary, apply_adopt, approve_quarantine_item, backup_directory,
-    check_updates_into_quarantine, collect_regular_files_sorted, compute_skill_hash,
-    diff_skill_dirs, get_quarantine_detail, ingest_into_quarantine, reconcile_all,
-    refresh_project_git_exclude, reject_quarantine_item, remove_materialized_path, resolve_drift,
-    resolve_git_common_dir, resolve_target_skill_dir, scan_adoptable, scan_plugin_skills, sync_all,
-    sync_single_projection,
+    ApiProviderOption, CliHarnessStatus, DirectoryDiff, IndependentDiscoveryResult,
+    IngestOutcome, IngestRequest, LlmVerdictReport, PluginDiscoveryResult, QuarantineDetail,
+    Stage1ScanOutcome, ToolsOverview, build_tools_overview, check_tool_versions,
+    collect_regular_files_sorted, detect_api_providers, detect_cli_harnesses, diff_skill_dirs,
+    get_quarantine_detail, ingest_into_quarantine, ingest_markdown_into_quarantine,
+    purge_expired_quarantine, reject_quarantine_item, run_stage1_scan, run_stage2_llm_review,
+    scan_independent_skills, scan_plugin_skills, update_tools,
 };
 
 use crate::state::{
@@ -41,25 +41,18 @@ pub fn api_router() -> Router<AppState> {
         .route("/api/v1/health", get(get_health))
         .route("/api/v1/workbench", get(get_workbench))
         .route("/api/v1/workbench/refresh", post(post_workbench_refresh))
+        .route("/api/v1/inventory", get(get_inventory))
+        .route("/api/v1/inventory/diff", get(get_inventory_diff))
         .route("/api/v1/groups", put(put_skill_group))
         .route("/api/v1/groups/{*item_key}", delete(delete_skill_group))
         .route("/api/v1/inspect", get(inspect_skill_path))
         .route("/api/v1/inspect/file", get(inspect_skill_file))
         .route("/api/v1/targets", get(get_targets))
-        .route("/api/v1/matrix", get(get_matrix))
-        .route("/api/v1/reconcile", post(post_reconcile))
-        .route("/api/v1/skills", get(list_skills).post(create_skill))
-        .route("/api/v1/skills/{slug}", get(get_skill_detail).delete(delete_skill))
-        .route(
-            "/api/v1/skills/{slug}/files/{*rel_path}",
-            get(get_skill_file).put(put_skill_file),
-        )
-        .route("/api/v1/projections", put(put_projection))
-        .route("/api/v1/sync", post(post_sync))
-        .route("/api/v1/projections/{id}/diff", get(get_projection_diff))
-        .route("/api/v1/projections/{id}/resolve", post(post_projection_resolve))
         .route("/api/v1/quarantine", get(list_quarantine))
         .route("/api/v1/quarantine/ingest", post(post_quarantine_ingest))
+        .route("/api/v1/quarantine/git", post(post_quarantine_git))
+        .route("/api/v1/quarantine/markdown", post(post_quarantine_markdown))
+        .route("/api/v1/quarantine/purge", post(post_quarantine_purge))
         .route(
             "/api/v1/quarantine/{id}",
             get(get_quarantine_item).delete(delete_quarantine_item),
@@ -68,22 +61,19 @@ pub fn api_router() -> Router<AppState> {
             "/api/v1/quarantine/{id}/files/{*rel_path}",
             get(get_quarantine_file),
         )
-        .route("/api/v1/quarantine/{id}/approve", post(post_quarantine_approve))
-        .route("/api/v1/updates/check", post(post_updates_check))
-        .route("/api/v1/adopt/scan", post(post_adopt_scan))
-        .route("/api/v1/adopt/apply", post(post_adopt_apply))
         .route("/api/v1/projects", get(list_projects).post(create_project))
         .route("/api/v1/projects/{id}", delete(delete_project))
-        .route("/api/v1/projects/{id}/lockfile", get(export_project_lockfile))
-        .route(
-            "/api/v1/projects/{id}/lockfile/install",
-            post(install_project_lockfile),
-        )
-        .route("/api/v1/profiles", get(list_profiles).post(upsert_profile))
-        .route("/api/v1/profiles/{id}", delete(delete_profile))
-        .route("/api/v1/profiles/{id}/apply", post(apply_profile))
         .route("/api/v1/baselines", post(create_baseline))
         .route("/api/v1/baselines/{id}", delete(delete_baseline))
+        .route("/api/v1/tools/status", get(get_tools_status))
+        .route("/api/v1/tools/check", post(post_tools_check))
+        .route("/api/v1/tools/update", post(post_tools_update))
+        .route("/api/v1/security/overview", get(get_security_overview))
+        .route("/api/v1/security/scan", post(post_security_scan))
+        .route(
+            "/api/v1/settings/llm",
+            get(get_llm_settings).put(put_llm_settings),
+        )
         .route("/api/v1/plugins", get(list_plugins))
         .route("/api/v1/activity", get(list_activity))
 }
@@ -94,7 +84,7 @@ struct HealthResponse {
     home: String,
     db_status: String,
     quarantine_count: usize,
-    skills_count: usize,
+    legacy_vault_present: bool,
     bound_port: u16,
 }
 
@@ -102,12 +92,14 @@ fn build_health_data(
     state: &AppState,
     db: &skilldeck_core::VaultDb,
 ) -> Result<HealthResponse, SkillError> {
+    let q_entries = db.quarantine_entry_count()?;
+    let q_legacy = db.quarantine_count()?;
     Ok(HealthResponse {
         version: env!("CARGO_PKG_VERSION").to_string(),
         home: state.home.to_string_lossy().to_string(),
         db_status: "ok".to_string(),
-        quarantine_count: db.quarantine_count()?,
-        skills_count: db.list_skills()?.len(),
+        quarantine_count: q_entries.max(q_legacy),
+        legacy_vault_present: state.layout.has_legacy_vault_store(),
         bound_port: state.bound_port,
     })
 }
@@ -132,6 +124,78 @@ struct TargetInfo {
     budget: TargetBudgetStatus,
 }
 
+fn runtime_to_target_id(runtime: &str) -> &str {
+    match runtime {
+        "claude-desktop" | "claude-code" => "claude",
+        "antigravity" => "antigravity",
+        "codex" => "universal_agents",
+        "cursor" => "cursor",
+        other => other,
+    }
+}
+
+fn build_target_infos(
+    resolved: Vec<ResolvedTarget>,
+    independent: &IndependentDiscoveryResult,
+    plugins: &PluginDiscoveryResult,
+    warn_total_index_chars: usize,
+) -> Vec<TargetInfo> {
+    let mut active_by_target: BTreeMap<String, Vec<(String, usize)>> = BTreeMap::new();
+    for s in &independent.skills {
+        active_by_target
+            .entry(s.target_id.clone())
+            .or_default()
+            .push((s.slug.clone(), s.description_chars));
+    }
+    for p in &plugins.skills {
+        if p.enabled {
+            let tid = runtime_to_target_id(&p.runtime);
+            active_by_target
+                .entry(tid.to_string())
+                .or_default()
+                .push((p.skill_slug.clone(), p.description_chars));
+        }
+    }
+    let budgets = compute_target_budgets(&resolved, &active_by_target, warn_total_index_chars);
+    resolved
+        .into_iter()
+        .zip(budgets)
+        .map(|(resolved, budget)| TargetInfo { resolved, budget })
+        .collect()
+}
+
+fn compute_inventory_overlaps(
+    independent: &IndependentDiscoveryResult,
+    plugins: &PluginDiscoveryResult,
+) -> Vec<TriggerOverlap> {
+    let mut map: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
+    for s in &independent.skills {
+        let entry = map
+            .entry(s.slug.clone())
+            .or_insert_with(|| (s.description.clone(), Vec::new()));
+        if !entry.1.contains(&s.target_id) {
+            entry.1.push(s.target_id.clone());
+        }
+    }
+    for p in &plugins.skills {
+        if !p.enabled {
+            continue;
+        }
+        let tid = runtime_to_target_id(&p.runtime).to_string();
+        let entry = map
+            .entry(p.skill_slug.clone())
+            .or_insert_with(|| (p.description.clone(), Vec::new()));
+        if !entry.1.contains(&tid) {
+            entry.1.push(tid);
+        }
+    }
+    let items: Vec<(String, String, Vec<String>)> = map
+        .into_iter()
+        .map(|(slug, (desc, targets))| (slug, desc, targets))
+        .collect();
+    detect_trigger_overlaps(&items, 0.45)
+}
+
 async fn get_targets(
     State(state): State<AppState>,
 ) -> Result<Json<ApiEnvelope<Vec<TargetInfo>>>, ApiError> {
@@ -141,753 +205,115 @@ async fn get_targets(
         let registry = st.load_registry()?;
         let resolved = registry.resolve_all();
         let db = st.db.lock().expect("db mutex");
-        let skills: BTreeMap<String, SkillRecord> = db
-            .list_skills()?
-            .into_iter()
-            .map(|s| (s.slug.clone(), s))
-            .collect();
-        let projections = db.list_projections(Some("global"), None)?;
-        let mut active_by_target: BTreeMap<String, Vec<(String, usize)>> = BTreeMap::new();
-        for p in projections {
-            if p.enabled
-                && let Some(s) = skills.get(&p.skill_slug)
-            {
-                active_by_target
-                    .entry(p.target_id)
-                    .or_default()
-                    .push((s.slug.clone(), s.description_chars));
-            }
-        }
-        let budgets =
-            compute_target_budgets(&resolved, &active_by_target, config.budgets.warn_total_index_chars);
-        Ok(resolved
-            .into_iter()
-            .zip(budgets)
-            .map(|(resolved, budget)| TargetInfo { resolved, budget })
-            .collect())
+        let independent = scan_independent_skills(&db, &registry, "global", None)?;
+        let plugins = scan_plugin_skills(&db, &st.layout)?;
+        Ok(build_target_infos(
+            resolved,
+            &independent,
+            &plugins,
+            config.budgets.warn_total_index_chars,
+        ))
     })
     .await?;
     Ok(ok_json(infos))
 }
 
 #[derive(Deserialize)]
-struct MatrixQuery {
+struct InventoryQuery {
     scope: Option<String>,
     project_id: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-struct MatrixSkillRow {
-    skill: SkillRecord,
-    #[serde(default)]
-    creator: String,
-    projections: BTreeMap<String, ProjectionRecord>,
-    overlap_warnings: Vec<String>,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-struct MatrixResponse {
+struct InventoryResponse {
     scope: String,
     project_id: Option<String>,
     targets: Vec<TargetInfo>,
-    rows: Vec<MatrixSkillRow>,
-    pending_count: usize,
-    conflict_count: usize,
+    independent: IndependentDiscoveryResult,
+    plugins: PluginDiscoveryResult,
+    groups: Vec<SkillGroupRecord>,
     trigger_overlaps: Vec<TriggerOverlap>,
 }
 
-fn build_matrix_data(
-    state: &AppState,
-    db: &skilldeck_core::VaultDb,
-    scope: String,
-    project_id: Option<String>,
-) -> Result<MatrixResponse, SkillError> {
-    let config = state.load_config()?;
-    let registry = state.load_registry()?;
-    let resolved = registry.resolve_all();
-    let skills = db.list_skills()?;
-    let projections = db.list_projections(Some(&scope), project_id.as_deref())?;
-
-    let mut by_skill: BTreeMap<String, BTreeMap<String, ProjectionRecord>> = BTreeMap::new();
-    let mut active_by_target: BTreeMap<String, Vec<(String, usize)>> = BTreeMap::new();
-    let mut pending_count = 0usize;
-    let mut conflict_count = 0usize;
-
-    for p in projections {
-        if matches!(p.drift_state.as_str(), "pending" | "missing" | "vault_ahead") {
-            pending_count += 1;
-        } else if matches!(p.drift_state.as_str(), "target_modified" | "conflict") {
-            conflict_count += 1;
-        }
-        if p.enabled
-            && let Some(sk) = skills.iter().find(|s| s.slug == p.skill_slug)
-        {
-            active_by_target
-                .entry(p.target_id.clone())
-                .or_default()
-                .push((sk.slug.clone(), sk.description_chars));
-        }
-        by_skill
-            .entry(p.skill_slug.clone())
-            .or_default()
-            .insert(p.target_id.clone(), p);
-    }
-
-    let budgets =
-        compute_target_budgets(&resolved, &active_by_target, config.budgets.warn_total_index_chars);
-    let targets: Vec<TargetInfo> = resolved
-        .iter()
-        .cloned()
-        .zip(budgets)
-        .map(|(resolved, budget)| TargetInfo { resolved, budget })
-        .collect();
-
-    let mut overlap_inputs = Vec::new();
-    let mut rows = Vec::new();
-    for skill in skills {
-        let proj_map = by_skill.remove(&skill.slug).unwrap_or_default();
-        let active_targets: Vec<String> = proj_map
-            .values()
-            .filter(|p| p.enabled)
-            .map(|p| p.target_id.clone())
-            .collect();
-        let active_set: BTreeSet<&str> = active_targets.iter().map(String::as_str).collect();
-        let mut overlap_warnings = Vec::new();
-        for t in &resolved {
-            if !t.detected {
-                continue;
-            }
-            let mut readers = Vec::new();
-            if active_set.contains(t.def.id.as_str()) {
-                readers.push(t.def.id.as_str());
-            }
-            for also in &t.def.also_reads_targets {
-                if active_set.contains(also.as_str()) {
-                    readers.push(also.as_str());
-                }
-            }
-            if readers.len() >= 2 {
-                overlap_warnings.push(format!(
-                    "{} reads both {}",
-                    t.def.label,
-                    readers.join(" & ")
-                ));
-            }
-        }
-            overlap_inputs.push((skill.slug.clone(), skill.description.clone(), active_targets));
-        let creator = derive_vault_skill_creator(&skill);
-        rows.push(MatrixSkillRow {
-            skill,
-            creator,
-            projections: proj_map,
-            overlap_warnings,
-        });
-    }
-
-    let trigger_overlaps = detect_trigger_overlaps(&overlap_inputs, 0.45);
-    Ok(MatrixResponse {
-        scope,
-        project_id,
-        targets,
-        rows,
-        pending_count,
-        conflict_count,
-        trigger_overlaps,
-    })
-}
-
-async fn get_matrix(
+async fn get_inventory(
     State(state): State<AppState>,
-    Query(q): Query<MatrixQuery>,
-) -> Result<Json<ApiEnvelope<MatrixResponse>>, ApiError> {
-    let scope = q.scope.unwrap_or_else(|| "global".into());
-    let project_id = q.project_id;
+    Query(q): Query<InventoryQuery>,
+) -> Result<Json<ApiEnvelope<InventoryResponse>>, ApiError> {
+    let (scope, project_id) = validate_workbench_scope(q.scope, q.project_id)?;
     let st = state.clone();
     let res = run_blocking(move || {
-        let db = st.db.lock().expect("db mutex");
-        build_matrix_data(&st, &db, scope, project_id)
-    })
-    .await?;
-
-    Ok(ok_json(res))
-}
-
-#[derive(Deserialize, Default)]
-struct ReconcileReq {
-    scope: Option<String>,
-    project_id: Option<String>,
-}
-
-async fn post_reconcile(
-    State(state): State<AppState>,
-    Json(req): Json<ReconcileReq>,
-) -> Result<Json<ApiEnvelope<ReconcileSummary>>, ApiError> {
-    let _guard = state.sync_lock.lock().await;
-    let st = state.clone();
-    let res = run_blocking(move || {
-        let registry = st.load_registry()?;
-        let db = st.db.lock().expect("db mutex");
-        reconcile_all(&db, &st.layout, &registry, req.scope.as_deref(), req.project_id.as_deref())
-    })
-    .await?;
-    Ok(ok_json(res))
-}
-
-async fn list_skills(
-    State(state): State<AppState>,
-) -> Result<Json<ApiEnvelope<Vec<SkillRecord>>>, ApiError> {
-    let db_arc = state.db.clone();
-    let list = run_blocking(move || {
-        let db = db_arc.lock().expect("db mutex");
-        db.list_skills()
-    })
-    .await?;
-    Ok(ok_json(list))
-}
-
-#[derive(Deserialize)]
-struct CreateSkillReq {
-    name: String,
-    description: String,
-    #[serde(default)]
-    create_scripts: bool,
-    #[serde(default)]
-    create_references: bool,
-    #[serde(default)]
-    target_ids: Vec<String>,
-}
-
-async fn create_skill(
-    State(state): State<AppState>,
-    Json(req): Json<CreateSkillReq>,
-) -> Result<Json<ApiEnvelope<SkillRecord>>, ApiError> {
-    let _guard = state.sync_lock.lock().await;
-    let st = state.clone();
-    let rec = run_blocking(move || {
-        let slug = SkillSlug::parse_strict(&req.name)?;
-        if req.description.trim().is_empty() {
-            return Err(SkillError::InvalidArgs("description cannot be empty".into()));
-        }
-        st.layout.ensure_dirs()?;
-        let vault_dir = st.layout.skill_dir(slug.as_str());
-        if vault_dir.exists() {
-            return Err(SkillError::BlockedByPolicy(format!(
-                "skill '{}' already exists in vault",
-                slug
-            )));
-        }
-        std::fs::create_dir_all(&vault_dir)?;
-        if req.create_scripts {
-            std::fs::create_dir_all(vault_dir.join("scripts"))?;
-        }
-        if req.create_references {
-            std::fs::create_dir_all(vault_dir.join("references"))?;
-        }
-
-        let fm = SkillFrontmatter {
-            name: slug.to_string(),
-            description: req.description.trim().to_string(),
-            license: None,
-            compatibility: None,
-            allowed_tools: None,
-            metadata: BTreeMap::new(),
-            extra: BTreeMap::new(),
-        };
-        let body = format!("# {}\n\nDescribe step-by-step instructions here.\n", slug);
-        let md = serialize_skill_md(&fm, &body)?;
-        std::fs::write(vault_dir.join("SKILL.md"), md)?;
-
-        let config = st.load_config()?;
-        let registry = st.load_registry()?;
-        let resolved = registry.resolve_all();
-        let engine = RuleEngine::load_with_user_dir(Some(&st.layout.rules_dir()))?;
-        let scan = scan_skill_dir(&vault_dir, &engine, &[])?;
-        let lint = lint_single_skill(slug.as_str(), &vault_dir, &req.target_ids, &resolved, &config);
-        let vault_hash = compute_skill_hash(&vault_dir)?;
-        let parsed = parse_skill_md(&std::fs::read_to_string(vault_dir.join("SKILL.md"))?)?;
-        let now = now_rfc3339();
-
-        let rec = SkillRecord {
-            slug: slug.to_string(),
-            display_name: parsed.frontmatter.name.clone(),
-            description: parsed.frontmatter.description.clone(),
-            description_chars: parsed.description_chars,
-            body_tokens_est: parsed.body_tokens_est,
-            frontmatter_json: serde_json::to_string(&parsed.frontmatter)
-                .map_err(|e| SkillError::Serialization(e.to_string()))?,
-            has_scripts: req.create_scripts,
-            has_openai_yaml: false,
-            source_type: "local".into(),
-            source_locator: Some("created-in-skilldeck".into()),
-            source_url: None,
-            source_ref: None,
-            source_commit: None,
-            source_skill_path: None,
-            vault_hash,
-            lint_status: lint_status_from_issues(&lint).into(),
-            risk_grade: scan.risk_grade.as_str().into(),
-            created_at: now.clone(),
-            updated_at: now,
-        };
-
-        let db = st.db.lock().expect("db mutex");
-        db.upsert_skill(&rec)?;
-        for tid in &req.target_ids {
-            if registry.resolve_by_id(tid).is_some() {
-                let mut proj = ProjectionRecord {
-                    id: new_uuid_v7(),
-                    skill_slug: slug.to_string(),
-                    target_id: tid.clone(),
-                    scope: "global".into(),
-                    project_id: None,
-                    enabled: true,
-                    sync_mode: config.default_sync_mode().into(),
-                    git_exclude: false,
-                    last_synced_hash: None,
-                    live_hash: None,
-                    drift_state: "pending".into(),
-                    last_synced_at: None,
-                };
-                db.upsert_projection(&proj)?;
-                sync_single_projection(&db, &st.layout, &config, &registry, &mut proj)?;
-            }
-        }
-        db.log_activity("create", Some(slug.as_str()), None, &format!("scaffolded skill '{}'", slug))?;
-        Ok(rec)
-    })
-    .await?;
-
-    Ok(ok_json(rec))
-}
-
-#[derive(Serialize)]
-struct ProjectionWithPath {
-    #[serde(flatten)]
-    projection: ProjectionRecord,
-    resolved_path: String,
-    target_label: String,
-}
-
-#[derive(Serialize)]
-struct SkillFileEntry {
-    rel_path: String,
-    size_bytes: u64,
-}
-
-#[derive(Serialize)]
-struct SkillDetailResponse {
-    skill: SkillRecord,
-    frontmatter: SkillFrontmatter,
-    body_markdown: String,
-    files: Vec<SkillFileEntry>,
-    projections: Vec<ProjectionWithPath>,
-    scan_report: ScanReport,
-    lint_issues: Vec<LintIssue>,
-    baselines: Vec<ScanBaselineRecord>,
-    trigger_overlaps: Vec<TriggerOverlap>,
-}
-
-async fn get_skill_detail(
-    State(state): State<AppState>,
-    Path(slug): Path<String>,
-) -> Result<Json<ApiEnvelope<SkillDetailResponse>>, ApiError> {
-    let st = state.clone();
-    let detail = run_blocking(move || {
-        let slug = SkillSlug::parse_strict(&slug)?;
         let config = st.load_config()?;
         let registry = st.load_registry()?;
         let resolved = registry.resolve_all();
         let db = st.db.lock().expect("db mutex");
-        let skill = db
-            .get_skill(slug.as_str())?
-            .ok_or_else(|| SkillError::NotFound(format!("skill '{}'", slug)))?;
-        let vault_dir = st.layout.skill_dir(slug.as_str());
-        let raw_md = std::fs::read_to_string(vault_dir.join("SKILL.md"))?;
-        let parsed = parse_skill_md(&raw_md)?;
-
-        let files_raw = collect_regular_files_sorted(&vault_dir)?;
-        let mut files = Vec::new();
-        for (rel_path, abs) in files_raw {
-            let size_bytes = std::fs::metadata(abs).map(|m| m.len()).unwrap_or(0);
-            files.push(SkillFileEntry { rel_path, size_bytes });
-        }
-
-        let raw_projs = db.list_projections_for_skill(slug.as_str())?;
-        let mut projections = Vec::new();
-        let mut active_targets = Vec::new();
-        for p in raw_projs {
-            if p.enabled {
-                active_targets.push(p.target_id.clone());
-            }
-            if let Some(t) = registry.resolve_by_id(&p.target_id) {
-                let path = resolve_target_skill_dir(&db, &p, &t)?;
-                projections.push(ProjectionWithPath {
-                    projection: p,
-                    resolved_path: path.to_string_lossy().to_string(),
-                    target_label: t.def.label,
-                });
-            }
-        }
-
-        let baselines = db.list_baselines_for_skill(slug.as_str())?;
-        let engine = RuleEngine::load_with_user_dir(Some(&st.layout.rules_dir()))?;
-        let scan_report = scan_skill_dir(&vault_dir, &engine, &baselines)?;
-        let lint_issues =
-            lint_single_skill(slug.as_str(), &vault_dir, &active_targets, &resolved, &config);
-
-        let all_skills = db.list_skills()?;
-        let all_projs = db.list_projections(None, None)?;
-        let overlap_inputs: Vec<(String, String, Vec<String>)> = all_skills
-            .into_iter()
-            .map(|s| {
-                let t_ids = all_projs
-                    .iter()
-                    .filter(|pr| pr.skill_slug == s.slug && pr.enabled)
-                    .map(|pr| pr.target_id.clone())
-                    .collect();
-                (s.slug, s.description, t_ids)
-            })
-            .collect();
-        let trigger_overlaps: Vec<TriggerOverlap> = detect_trigger_overlaps(&overlap_inputs, 0.45)
-            .into_iter()
-            .filter(|o| o.skill_a == slug.as_str() || o.skill_b == slug.as_str())
-            .collect();
-
-        Ok(SkillDetailResponse {
-            skill,
-            frontmatter: parsed.frontmatter,
-            body_markdown: parsed.body,
-            files,
-            projections,
-            scan_report,
-            lint_issues,
-            baselines,
+        let independent = scan_independent_skills(&db, &registry, &scope, project_id.as_deref())?;
+        let plugins = scan_plugin_skills(&db, &st.layout)?;
+        let groups = db.list_skill_groups()?;
+        let trigger_overlaps = compute_inventory_overlaps(&independent, &plugins);
+        let targets = build_target_infos(
+            resolved,
+            &independent,
+            &plugins,
+            config.budgets.warn_total_index_chars,
+        );
+        Ok(InventoryResponse {
+            scope,
+            project_id,
+            targets,
+            independent,
+            plugins,
+            groups,
             trigger_overlaps,
         })
     })
     .await?;
-
-    Ok(ok_json(detail))
-}
-
-#[derive(Serialize)]
-struct FileContentResponse {
-    rel_path: String,
-    content: String,
-}
-
-async fn get_skill_file(
-    State(state): State<AppState>,
-    Path((slug, rel_path)): Path<(String, String)>,
-) -> Result<Json<ApiEnvelope<FileContentResponse>>, ApiError> {
-    let st = state.clone();
-    let res = run_blocking(move || {
-        let slug = SkillSlug::parse_strict(&slug)?;
-        let rel = validate_skill_rel_path(&rel_path)?;
-        let abs = st.layout.skill_dir(slug.as_str()).join(&rel);
-        if !abs.is_file() {
-            return Err(SkillError::NotFound(format!("file '{}'", rel_path)));
-        }
-        let content = std::fs::read_to_string(&abs)
-            .map_err(|e| SkillError::InvalidArgs(format!("file is not valid UTF-8 text: {}", e)))?;
-        Ok(FileContentResponse {
-            rel_path: rel.to_string_lossy().replace('\\', "/"),
-            content,
-        })
-    })
-    .await?;
     Ok(ok_json(res))
 }
 
 #[derive(Deserialize)]
-struct PutFileReq {
-    content: String,
+struct InventoryDiffQuery {
+    left: String,
+    right: String,
+    left_label: Option<String>,
+    right_label: Option<String>,
 }
 
-async fn put_skill_file(
+async fn get_inventory_diff(
     State(state): State<AppState>,
-    Path((slug, rel_path)): Path<(String, String)>,
-    Json(req): Json<PutFileReq>,
-) -> Result<Json<ApiEnvelope<SkillRecord>>, ApiError> {
-    let _guard = state.sync_lock.lock().await;
-    let st = state.clone();
-    let updated = run_blocking(move || {
-        let slug = SkillSlug::parse_strict(&slug)?;
-        let rel = validate_skill_rel_path(&rel_path)?;
-        let vault_dir = st.layout.skill_dir(slug.as_str());
-        if !vault_dir.is_dir() {
-            return Err(SkillError::NotFound(format!("skill '{}'", slug)));
-        }
-        let rel_posix = rel.to_string_lossy().replace('\\', "/");
-        if rel_posix.eq_ignore_ascii_case("SKILL.md") {
-            // Validate frontmatter before writing
-            parse_skill_md(&req.content)?;
-        }
-
-        let target_file = vault_dir.join(&rel);
-        if let Some(parent) = target_file.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&target_file, &req.content)?;
-
-        let config = st.load_config()?;
-        let registry = st.load_registry()?;
-        let resolved = registry.resolve_all();
-        let db = st.db.lock().expect("db mutex");
-        let mut skill = db
-            .get_skill(slug.as_str())?
-            .ok_or_else(|| SkillError::NotFound(format!("skill '{}'", slug)))?;
-
-        let raw_md = std::fs::read_to_string(vault_dir.join("SKILL.md"))?;
-        let parsed = parse_skill_md(&raw_md)?;
-        let baselines = db.list_baselines_for_skill(slug.as_str())?;
-        let engine = RuleEngine::load_with_user_dir(Some(&st.layout.rules_dir()))?;
-        let scan = scan_skill_dir(&vault_dir, &engine, &baselines)?;
-
-        let projs = db.list_projections_for_skill(slug.as_str())?;
-        let active_targets: Vec<String> = projs
-            .iter()
-            .filter(|p| p.enabled)
-            .map(|p| p.target_id.clone())
-            .collect();
-        let lint = lint_single_skill(slug.as_str(), &vault_dir, &active_targets, &resolved, &config);
-
-        skill.display_name = parsed.frontmatter.name.clone();
-        skill.description = parsed.frontmatter.description.clone();
-        skill.description_chars = parsed.description_chars;
-        skill.body_tokens_est = parsed.body_tokens_est;
-        skill.frontmatter_json = serde_json::to_string(&parsed.frontmatter)
-            .map_err(|e| SkillError::Serialization(e.to_string()))?;
-        skill.has_scripts = vault_dir.join("scripts").is_dir();
-        skill.has_openai_yaml = vault_dir.join("agents/openai.yaml").is_file();
-        skill.vault_hash = compute_skill_hash(&vault_dir)?;
-        skill.lint_status = lint_status_from_issues(&lint).into();
-        skill.risk_grade = scan.risk_grade.as_str().into();
-        skill.updated_at = now_rfc3339();
-        db.upsert_skill(&skill)?;
-
-        reconcile_all(&db, &st.layout, &registry, None, None)?;
-        Ok(skill)
-    })
-    .await?;
-    Ok(ok_json(updated))
-}
-
-#[derive(Deserialize, Default)]
-struct DeleteSkillQuery {
-    remove_projections: Option<bool>,
-}
-
-async fn delete_skill(
-    State(state): State<AppState>,
-    Path(slug): Path<String>,
-    Query(q): Query<DeleteSkillQuery>,
-) -> Result<Json<ApiEnvelope<bool>>, ApiError> {
-    let _guard = state.sync_lock.lock().await;
-    let st = state.clone();
-    let remove_projs = q.remove_projections.unwrap_or(true);
-    let ok = run_blocking(move || {
-        let slug = SkillSlug::parse_strict(&slug)?;
-        let config = st.load_config()?;
-        let registry = st.load_registry()?;
-        let db = st.db.lock().expect("db mutex");
-        let Some(_) = db.get_skill(slug.as_str())? else {
-            return Err(SkillError::NotFound(format!("skill '{}'", slug)));
-        };
-
-        if remove_projs {
-            for proj in db.list_projections_for_skill(slug.as_str())? {
-                if let Some(t) = registry.resolve_by_id(&proj.target_id) {
-                    let target_dir = resolve_target_skill_dir(&db, &proj, &t)?;
-                    let _ = remove_materialized_path(&target_dir);
-                }
-            }
-        }
-
-        let vault_dir = st.layout.skill_dir(slug.as_str());
-        backup_directory(
-            &vault_dir,
-            &st.layout.backups_dir(),
-            slug.as_str(),
-            config.sync.max_backups,
-        )?;
-        remove_materialized_path(&vault_dir)?;
-        let deleted = db.delete_skill(slug.as_str())?;
-        db.log_activity("remove", Some(slug.as_str()), None, &format!("removed skill '{}' from vault", slug))?;
-        Ok(deleted)
-    })
-    .await?;
-    Ok(ok_json(ok))
-}
-
-#[derive(Deserialize)]
-struct PutProjectionReq {
-    skill_slug: String,
-    target_id: String,
-    #[serde(default = "default_global")]
-    scope: String,
-    project_id: Option<String>,
-    enabled: bool,
-    sync_mode: Option<String>,
-    #[serde(default)]
-    git_exclude: bool,
-}
-
-fn default_global() -> String {
-    "global".into()
-}
-
-async fn put_projection(
-    State(state): State<AppState>,
-    Json(req): Json<PutProjectionReq>,
-) -> Result<Json<ApiEnvelope<ProjectionRecord>>, ApiError> {
-    let _guard = state.sync_lock.lock().await;
-    let st = state.clone();
-    let proj = run_blocking(move || {
-        let slug = SkillSlug::parse_strict(&req.skill_slug)?;
-        let config = st.load_config()?;
-        let registry = st.load_registry()?;
-        if registry.resolve_by_id(&req.target_id).is_none() {
-            return Err(SkillError::NotFound(format!("target '{}'", req.target_id)));
-        }
-        let db = st.db.lock().expect("db mutex");
-        if db.get_skill(slug.as_str())?.is_none() {
-            return Err(SkillError::NotFound(format!("skill '{}'", slug)));
-        }
-
-        let mut proj = db
-            .find_projection(
-                slug.as_str(),
-                &req.target_id,
-                &req.scope,
-                req.project_id.as_deref(),
-            )?
-            .unwrap_or_else(|| ProjectionRecord {
-                id: new_uuid_v7(),
-                skill_slug: slug.to_string(),
-                target_id: req.target_id.clone(),
-                scope: req.scope.clone(),
-                project_id: req.project_id.clone(),
-                enabled: req.enabled,
-                sync_mode: req
-                    .sync_mode
-                    .clone()
-                    .unwrap_or_else(|| config.default_sync_mode().into()),
-                git_exclude: if req.scope == "project" {
-                    req.git_exclude
-                } else {
-                    false
-                },
-                last_synced_hash: None,
-                live_hash: None,
-                drift_state: "pending".into(),
-                last_synced_at: None,
-            });
-
-        proj.enabled = req.enabled;
-        if let Some(mode) = req.sync_mode {
-            proj.sync_mode = mode;
-        }
-        if req.scope == "project" {
-            proj.git_exclude = req.git_exclude;
-        }
-        db.upsert_projection(&proj)?;
-        sync_single_projection(&db, &st.layout, &config, &registry, &mut proj)?;
-        Ok(proj)
-    })
-    .await?;
-
-    Ok(ok_json(proj))
-}
-
-#[derive(Deserialize, Default)]
-struct SyncReq {
-    scope: Option<String>,
-    project_id: Option<String>,
-    target_id: Option<String>,
-    #[serde(default)]
-    dry_run: bool,
-}
-
-async fn post_sync(
-    State(state): State<AppState>,
-    Json(req): Json<SyncReq>,
-) -> Result<Json<ApiEnvelope<SyncSummary>>, ApiError> {
-    let _guard = state.sync_lock.lock().await;
-    let st = state.clone();
-    let res = run_blocking(move || {
-        let config = st.load_config()?;
-        let registry = st.load_registry()?;
-        let db = st.db.lock().expect("db mutex");
-        sync_all(
-            &db,
-            &st.layout,
-            &config,
-            &registry,
-            req.scope.as_deref(),
-            req.project_id.as_deref(),
-            req.target_id.as_deref(),
-            req.dry_run,
-        )
-    })
-    .await?;
-    Ok(ok_json(res))
-}
-
-async fn get_projection_diff(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
+    Query(q): Query<InventoryDiffQuery>,
 ) -> Result<Json<ApiEnvelope<DirectoryDiff>>, ApiError> {
     let st = state.clone();
     let diff = run_blocking(move || {
-        let registry = st.load_registry()?;
-        let db = st.db.lock().expect("db mutex");
-        let proj = db
-            .get_projection(&id)?
-            .ok_or_else(|| SkillError::NotFound(format!("projection '{}'", id)))?;
-        let target = registry
-            .resolve_by_id(&proj.target_id)
-            .ok_or_else(|| SkillError::NotFound(format!("target '{}'", proj.target_id)))?;
-        let vault_dir = st.layout.skill_dir(&proj.skill_slug);
-        let target_dir = resolve_target_skill_dir(&db, &proj, &target)?;
-        diff_skill_dirs(&vault_dir, &target_dir, "vault", &proj.target_id)
+        let left_dir = is_allowed_skill_dir(&st, std::path::Path::new(&q.left))?;
+        let right_dir = is_allowed_skill_dir(&st, std::path::Path::new(&q.right))?;
+        let l_lbl = q.left_label.as_deref().unwrap_or("Copy A");
+        let r_lbl = q.right_label.as_deref().unwrap_or("Copy B");
+        diff_skill_dirs(&left_dir, &right_dir, l_lbl, r_lbl)
     })
     .await?;
     Ok(ok_json(diff))
 }
 
-#[derive(Deserialize)]
-struct ResolveReq {
-    action: ResolveAction,
+#[derive(Clone, Serialize, Deserialize)]
+struct ProjectSummary {
+    #[serde(flatten)]
+    project: ProjectRecord,
+    is_worktree: bool,
 }
 
-async fn post_projection_resolve(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    Json(req): Json<ResolveReq>,
-) -> Result<Json<ApiEnvelope<ProjectionRecord>>, ApiError> {
-    let _guard = state.sync_lock.lock().await;
-    let st = state.clone();
-    let res = run_blocking(move || {
-        let config = st.load_config()?;
-        let registry = st.load_registry()?;
-        let db = st.db.lock().expect("db mutex");
-        resolve_drift(&db, &st.layout, &config, &registry, &id, req.action)
-    })
-    .await?;
-    Ok(ok_json(res))
-}
-
-async fn list_quarantine(
-    State(state): State<AppState>,
-) -> Result<Json<ApiEnvelope<Vec<skilldeck_core::QuarantineItemRecord>>>, ApiError> {
-    let db_arc = state.db.clone();
-    let items = run_blocking(move || {
-        let db = db_arc.lock().expect("db mutex");
-        db.list_quarantine_items()
-    })
-    .await?;
-    Ok(ok_json(items))
+fn build_projects_data(db: &skilldeck_core::VaultDb) -> Result<Vec<ProjectSummary>, SkillError> {
+    let projects = db.list_projects()?;
+    let mut out = Vec::new();
+    for project in projects {
+        let is_worktree = std::path::Path::new(&project.display_path)
+            .join(".git")
+            .is_file();
+        out.push(ProjectSummary {
+            project,
+            is_worktree,
+        });
+    }
+    Ok(out)
 }
 
 // === Unified Workbench Snapshot & Stale-While-Revalidate Cache ===
@@ -911,14 +337,30 @@ struct WorkbenchPayload {
     project_id: Option<String>,
     cached_at: Option<String>,
     health: HealthResponse,
-    matrix: MatrixResponse,
-    adopt_scan: AdoptScanResult,
+    targets: Vec<TargetInfo>,
+    independent: IndependentDiscoveryResult,
     plugins: PluginDiscoveryResult,
-    quarantine: Vec<skilldeck_core::QuarantineItemRecord>,
+    quarantine: Vec<QuarantineSummary>,
     projects: Vec<ProjectSummary>,
-    profiles: Vec<ProfileRecord>,
-    #[serde(default)]
     groups: Vec<SkillGroupRecord>,
+    trigger_overlaps: Vec<TriggerOverlap>,
+    scan_runs: Vec<ScanRunRecord>,
+    tool_versions: Vec<ToolVersionRecord>,
+    llm_config: LlmConfig,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct QuarantineSummary {
+    #[serde(flatten)]
+    item: skilldeck_core::QuarantineItemRecord,
+    #[serde(default)]
+    input_kind: Option<String>,
+    #[serde(default)]
+    expires_at: Option<String>,
+    #[serde(default)]
+    latest_scan_run_id: Option<String>,
+    #[serde(default)]
+    size_bytes: Option<i64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -937,10 +379,9 @@ struct WorkbenchRefreshResponse {
     cached_at: Option<String>,
 }
 
-fn empty_adopt_scan() -> AdoptScanResult {
-    AdoptScanResult {
-        ready: Vec::new(),
-        conflicts: Vec::new(),
+fn empty_independent_discovery() -> IndependentDiscoveryResult {
+    IndependentDiscoveryResult {
+        skills: Vec::new(),
         skipped_invalid: Vec::new(),
     }
 }
@@ -948,12 +389,37 @@ fn empty_adopt_scan() -> AdoptScanResult {
 fn empty_plugin_discovery() -> PluginDiscoveryResult {
     PluginDiscoveryResult {
         skills: Vec::new(),
+        bundles: Vec::new(),
         plugin_count: 0,
         enabled_skill_count: 0,
         total_description_chars: 0,
         scanned_sources: Vec::new(),
         warnings: Vec::new(),
     }
+}
+
+fn build_quarantine_summaries(
+    db: &skilldeck_core::VaultDb,
+) -> Result<Vec<QuarantineSummary>, SkillError> {
+    let items = db.list_quarantine_items()?;
+    let entries: BTreeMap<String, QuarantineEntryRecord> = db
+        .list_quarantine_entries()?
+        .into_iter()
+        .map(|e| (e.id.clone(), e))
+        .collect();
+    Ok(items
+        .into_iter()
+        .map(|item| {
+            let meta = entries.get(&item.id);
+            QuarantineSummary {
+                input_kind: meta.map(|m| m.input_kind.clone()),
+                expires_at: meta.map(|m| m.expires_at.clone()),
+                latest_scan_run_id: meta.and_then(|m| m.latest_scan_run_id.clone()),
+                size_bytes: meta.map(|m| m.size_bytes),
+                item,
+            }
+        })
+        .collect())
 }
 
 fn validate_workbench_scope(
@@ -988,39 +454,53 @@ fn build_fast_workbench_payload(
     project_id: Option<String>,
     existing: Option<WorkbenchPayload>,
 ) -> Result<WorkbenchPayload, SkillError> {
+    let config = state.load_config()?;
+    let registry = state.load_registry()?;
+    let resolved = registry.resolve_all();
     let health = build_health_data(state, db)?;
-    let matrix = build_matrix_data(state, db, scope.to_string(), project_id.clone())?;
-    let quarantine = db.list_quarantine_items()?;
+    let quarantine = build_quarantine_summaries(db)?;
     let projects = build_projects_data(db)?;
-    let profiles = db.list_profiles()?;
     let groups = db.list_skill_groups()?;
+    let scan_runs = db.list_latest_scan_runs()?;
+    let tool_versions = db.list_tool_versions()?;
 
-    let vaulted_slugs: BTreeSet<&str> = matrix.rows.iter().map(|r| r.skill.slug.as_str()).collect();
-    let (adopt_scan, plugins, cached_at) = if let Some(prev) = existing {
-        let mut filtered_adopt = prev.adopt_scan;
-        filtered_adopt
-            .ready
-            .retain(|g| !vaulted_slugs.contains(g.slug.as_str()));
-        filtered_adopt
-            .conflicts
-            .retain(|g| !vaulted_slugs.contains(g.slug.as_str()));
-        (filtered_adopt, prev.plugins, prev.cached_at)
+    let (independent, plugins, trigger_overlaps, cached_at) = if let Some(prev) = existing {
+        (
+            prev.independent,
+            prev.plugins,
+            prev.trigger_overlaps,
+            prev.cached_at,
+        )
     } else {
-        (empty_adopt_scan(), empty_plugin_discovery(), None)
+        (
+            empty_independent_discovery(),
+            empty_plugin_discovery(),
+            Vec::new(),
+            None,
+        )
     };
+    let targets = build_target_infos(
+        resolved,
+        &independent,
+        &plugins,
+        config.budgets.warn_total_index_chars,
+    );
 
     Ok(WorkbenchPayload {
         scope: scope.to_string(),
         project_id,
         cached_at,
         health,
-        matrix,
-        adopt_scan,
+        targets,
+        independent,
         plugins,
         quarantine,
         projects,
-        profiles,
         groups,
+        trigger_overlaps,
+        scan_runs,
+        tool_versions,
+        llm_config: config.llm,
     })
 }
 
@@ -1030,29 +510,41 @@ fn build_full_workbench_payload(
     scope: &str,
     project_id: Option<String>,
 ) -> Result<WorkbenchPayload, SkillError> {
+    let _ = purge_expired_quarantine(db, &state.layout);
+    let config = state.load_config()?;
     let registry = state.load_registry()?;
-    let _ = reconcile_all(db, &state.layout, &registry, Some(scope), project_id.as_deref())?;
-    let health = build_health_data(state, db)?;
-    let matrix = build_matrix_data(state, db, scope.to_string(), project_id.clone())?;
-    let adopt_scan = scan_adoptable(db, &registry, true)?;
+    let resolved = registry.resolve_all();
+    let independent = scan_independent_skills(db, &registry, scope, project_id.as_deref())?;
     let plugins = scan_plugin_skills(db, &state.layout)?;
-    let quarantine = db.list_quarantine_items()?;
+    let targets = build_target_infos(
+        resolved,
+        &independent,
+        &plugins,
+        config.budgets.warn_total_index_chars,
+    );
+    let trigger_overlaps = compute_inventory_overlaps(&independent, &plugins);
+    let health = build_health_data(state, db)?;
+    let quarantine = build_quarantine_summaries(db)?;
     let projects = build_projects_data(db)?;
-    let profiles = db.list_profiles()?;
     let groups = db.list_skill_groups()?;
+    let scan_runs = db.list_latest_scan_runs()?;
+    let tool_versions = db.list_tool_versions()?;
 
     Ok(WorkbenchPayload {
         scope: scope.to_string(),
         project_id,
         cached_at: Some(now_rfc3339()),
         health,
-        matrix,
-        adopt_scan,
+        targets,
+        independent,
         plugins,
         quarantine,
         projects,
-        profiles,
         groups,
+        trigger_overlaps,
+        scan_runs,
+        tool_versions,
+        llm_config: config.llm,
     })
 }
 
@@ -1080,16 +572,17 @@ fn spawn_workbench_refresh(
         let pid = project_id.clone();
         let cache_key = key.clone();
 
-        let res = tokio::task::spawn_blocking(move || -> Result<(String, Option<String>), SkillError> {
-            let db = st.db.lock().expect("db mutex");
-            let payload = build_full_workbench_payload(&st, &db, &sc, pid)?;
-            let updated_at = payload.cached_at.clone().unwrap_or_else(now_rfc3339);
-            let json = serde_json::to_string(&payload)
-                .map_err(|e| SkillError::Serialization(e.to_string()))?;
-            db.set_workbench_cache(&cache_key, &json, &updated_at)?;
-            Ok((json, Some(updated_at)))
-        })
-        .await;
+        let res =
+            tokio::task::spawn_blocking(move || -> Result<(String, Option<String>), SkillError> {
+                let db = st.db.lock().expect("db mutex");
+                let payload = build_full_workbench_payload(&st, &db, &sc, pid)?;
+                let updated_at = payload.cached_at.clone().unwrap_or_else(now_rfc3339);
+                let json = serde_json::to_string(&payload)
+                    .map_err(|e| SkillError::Serialization(e.to_string()))?;
+                db.set_workbench_cache(&cache_key, &json, &updated_at)?;
+                Ok((json, Some(updated_at)))
+            })
+            .await;
 
         let mut cache = state.workbench_cache.lock().expect("workbench cache mutex");
         let entry = cache.entries.entry(key).or_default();
@@ -1124,8 +617,7 @@ pub async fn workbench_dirty_middleware(
 
     let is_mutation = matches!(method, Method::POST | Method::PUT | Method::DELETE)
         && path.starts_with("/api/v1/")
-        && path != "/api/v1/workbench/refresh"
-        && path != "/api/v1/adopt/scan";
+        && path != "/api/v1/workbench/refresh";
 
     if is_mutation
         && res.status().is_success()
@@ -1250,27 +742,6 @@ async fn post_workbench_refresh(
     }))
 }
 
-fn derive_vault_skill_creator(skill: &SkillRecord) -> String {
-    if let Ok(fm) = serde_json::from_str::<SkillFrontmatter>(&skill.frontmatter_json)
-        && let Some(c) = fm.creator_hint()
-    {
-        return c;
-    }
-    if let Some(url) = &skill.source_url {
-        let stripped = url.trim_start_matches("https://").trim_start_matches("http://");
-        let mut parts = stripped.split('/');
-        let _host = parts.next();
-        if let Some(owner) = parts.next().filter(|s| !s.is_empty()) {
-            return owner.to_string();
-        }
-    }
-    match skill.source_type.as_str() {
-        "local" | "adopted" => "You (Local)".into(),
-        "archive" => "Archive".into(),
-        other => other.to_string(),
-    }
-}
-
 #[derive(Deserialize)]
 struct SetGroupReq {
     item_key: String,
@@ -1316,6 +787,18 @@ struct InspectFileQuery {
 }
 
 #[derive(Serialize)]
+struct SkillFileEntry {
+    rel_path: String,
+    size_bytes: u64,
+}
+
+#[derive(Serialize)]
+struct FileContentResponse {
+    rel_path: String,
+    content: String,
+}
+
+#[derive(Serialize)]
 struct PathInspectResponse {
     path: String,
     slug_hint: String,
@@ -1324,9 +807,31 @@ struct PathInspectResponse {
     description_chars: usize,
     body_tokens_est: usize,
     creator: String,
+    declared_version: Option<String>,
     files: Vec<SkillFileEntry>,
     scan_report: ScanReport,
     lint_issues: Vec<LintIssue>,
+}
+
+fn cache_allows_dir(p: &WorkbenchPayload, norm_cand: &str) -> bool {
+    if p.plugins.skills.iter().any(|s| {
+        normalize_path_key(std::path::Path::new(&s.skill_dir)) == norm_cand
+            || (!s.plugin_root.is_empty()
+                && normalize_path_key(std::path::Path::new(&s.plugin_root)) == norm_cand)
+    }) {
+        return true;
+    }
+    if p.plugins
+        .bundles
+        .iter()
+        .any(|b| normalize_path_key(std::path::Path::new(&b.root_path)) == norm_cand)
+    {
+        return true;
+    }
+    p.independent
+        .skills
+        .iter()
+        .any(|i| normalize_path_key(std::path::Path::new(&i.path)) == norm_cand)
 }
 
 fn is_allowed_skill_dir(state: &AppState, candidate: &std::path::Path) -> Result<PathBuf, SkillError> {
@@ -1335,35 +840,17 @@ fn is_allowed_skill_dir(state: &AppState, candidate: &std::path::Path) -> Result
         for entry in cache.entries.values() {
             if let Some(raw) = &entry.snapshot_json
                 && let Ok(p) = serde_json::from_str::<WorkbenchPayload>(raw)
+                && cache_allows_dir(&p, &norm_cand)
             {
-                if p.plugins
-                    .skills
-                    .iter()
-                    .any(|s| normalize_path_key(std::path::Path::new(&s.skill_dir)) == norm_cand)
-                {
-                    return Ok(candidate.to_path_buf());
-                }
-                if p.adopt_scan
-                    .ready
-                    .iter()
-                    .flat_map(|g| &g.instances)
-                    .any(|i| normalize_path_key(std::path::Path::new(&i.path)) == norm_cand)
-                    || p.adopt_scan
-                        .conflicts
-                        .iter()
-                        .flat_map(|g| &g.instances)
-                        .any(|i| normalize_path_key(std::path::Path::new(&i.path)) == norm_cand)
-                {
-                    return Ok(candidate.to_path_buf());
-                }
+                return Ok(candidate.to_path_buf());
             }
         }
     }
 
-    if let Ok(store_canon) = std::fs::canonicalize(state.layout.store_dir())
+    if let Ok(q_canon) = std::fs::canonicalize(state.layout.quarantine_dir())
         && let Ok(cand_canon) = std::fs::canonicalize(candidate)
-        && cand_canon.starts_with(&store_canon)
-        && cand_canon != store_canon
+        && cand_canon.starts_with(&q_canon)
+        && cand_canon != q_canon
     {
         return Ok(cand_canon);
     }
@@ -1371,29 +858,39 @@ fn is_allowed_skill_dir(state: &AppState, candidate: &std::path::Path) -> Result
     let registry = state.load_registry()?;
     let db = state.db.lock().expect("db mutex");
     let plugins = scan_plugin_skills(&db, &state.layout)?;
-    if plugins
+    if plugins.skills.iter().any(|s| {
+        normalize_path_key(std::path::Path::new(&s.skill_dir)) == norm_cand
+            || (!s.plugin_root.is_empty()
+                && normalize_path_key(std::path::Path::new(&s.plugin_root)) == norm_cand)
+    }) || plugins
+        .bundles
+        .iter()
+        .any(|b| normalize_path_key(std::path::Path::new(&b.root_path)) == norm_cand)
+    {
+        return Ok(candidate.to_path_buf());
+    }
+
+    let global_ind = scan_independent_skills(&db, &registry, "global", None)?;
+    if global_ind
         .skills
         .iter()
-        .any(|s| normalize_path_key(std::path::Path::new(&s.skill_dir)) == norm_cand)
-    {
-        return Ok(candidate.to_path_buf());
-    }
-    let adopt = scan_adoptable(&db, &registry, true)?;
-    if adopt
-        .ready
-        .iter()
-        .flat_map(|g| &g.instances)
         .any(|i| normalize_path_key(std::path::Path::new(&i.path)) == norm_cand)
-        || adopt
-            .conflicts
-            .iter()
-            .flat_map(|g| &g.instances)
-            .any(|i| normalize_path_key(std::path::Path::new(&i.path)) == norm_cand)
     {
         return Ok(candidate.to_path_buf());
     }
+    for proj in db.list_projects()? {
+        let proj_ind = scan_independent_skills(&db, &registry, "project", Some(&proj.id))?;
+        if proj_ind
+            .skills
+            .iter()
+            .any(|i| normalize_path_key(std::path::Path::new(&i.path)) == norm_cand)
+        {
+            return Ok(candidate.to_path_buf());
+        }
+    }
+
     Err(SkillError::BlockedByPolicy(
-        "path is not a recognized local or plugin skill directory".into(),
+        "path is not a recognized harness skill or plugin directory".into(),
     ))
 }
 
@@ -1405,25 +902,8 @@ async fn inspect_skill_path(
     let res = run_blocking(move || {
         let dir = is_allowed_skill_dir(&st, std::path::Path::new(&q.path))?;
         let skill_md = dir.join("SKILL.md");
-        if !skill_md.is_file() {
-            return Err(SkillError::NotFound("SKILL.md not found".into()));
-        }
-        let raw = std::fs::read_to_string(&skill_md)?;
-        let parsed = parse_skill_md(&raw)?;
-        let creator = parsed
-            .frontmatter
-            .creator_hint()
-            .unwrap_or_else(|| "Discovered".into());
         let engine = RuleEngine::load_with_user_dir(Some(&st.layout.rules_dir()))?;
         let scan_report = scan_skill_dir(&dir, &engine, &[])?;
-        let registry = st.load_registry()?;
-        let resolved = registry.resolve_all();
-        let config = st.load_config()?;
-        let slug_hint = dir
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| parsed.frontmatter.name.clone());
-        let lint_issues = lint_single_skill(&slug_hint, &dir, &[], &resolved, &config);
         let mut files = Vec::new();
         for (rel_path, abs) in collect_regular_files_sorted(&dir)? {
             let size_bytes = std::fs::metadata(abs).map(|m| m.len()).unwrap_or(0);
@@ -1432,17 +912,180 @@ async fn inspect_skill_path(
                 size_bytes,
             });
         }
+
+        if skill_md.is_file() {
+            let raw = std::fs::read_to_string(&skill_md)?;
+            let parsed = parse_skill_md(&raw)?;
+            let creator = parsed
+                .frontmatter
+                .creator_hint()
+                .unwrap_or_else(|| "Discovered".into());
+            let declared_version = parsed.frontmatter.version_hint();
+            let registry = st.load_registry()?;
+            let resolved = registry.resolve_all();
+            let config = st.load_config()?;
+            let slug_hint = dir
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| parsed.frontmatter.name.clone());
+            let lint_issues = lint_single_skill(&slug_hint, &dir, &[], &resolved, &config);
+            return Ok(PathInspectResponse {
+                path: dir.to_string_lossy().to_string(),
+                slug_hint,
+                frontmatter: parsed.frontmatter,
+                body_markdown: parsed.body,
+                description_chars: parsed.description_chars,
+                body_tokens_est: parsed.body_tokens_est,
+                creator,
+                declared_version,
+                files,
+                scan_report,
+                lint_issues,
+            });
+        }
+
+        // Plugin bundle inspection without root SKILL.md (manifest + bundled skills/hooks/assets)
+        let manifest_candidates = [
+            ".claude-plugin/plugin.json",
+            ".cursor-plugin/plugin.json",
+            ".codex-plugin/plugin.json",
+            "plugin.json",
+            "gemini-extension.json",
+        ];
+        let manifest_rel = manifest_candidates
+            .iter()
+            .find(|rel| dir.join(rel).is_file())
+            .copied();
+
+        let norm_dir = normalize_path_key(&dir);
+        let is_known_bundle = manifest_rel.is_some()
+            || files.iter().any(|f| f.rel_path.ends_with("/SKILL.md"))
+            || {
+                let db = st.db.lock().expect("db mutex");
+                scan_plugin_skills(&db, &st.layout)
+                    .map(|p| {
+                        p.bundles
+                            .iter()
+                            .any(|b| normalize_path_key(std::path::Path::new(&b.root_path)) == norm_dir)
+                    })
+                    .unwrap_or(false)
+            };
+
+        if !is_known_bundle {
+            return Err(SkillError::NotFound(
+                "SKILL.md or plugin manifest not found".into(),
+            ));
+        }
+
+        let dir_slug = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "plugin-bundle".into());
+
+        let mut name = dir_slug.clone();
+        let mut description = "Plugin bundle directory (read-only inspection)".to_string();
+        let mut declared_version: Option<String> = None;
+        let mut creator = "Plugin author".to_string();
+        let mut license: Option<String> = None;
+
+        if let Some(rel) = manifest_rel
+            && let Ok(raw) = std::fs::read_to_string(dir.join(rel))
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+        {
+            if let Some(n) = val.get("name").and_then(|v| v.as_str()) {
+                let t = n.trim();
+                if !t.is_empty() {
+                    name = t.to_string();
+                }
+            }
+            if let Some(d) = val.get("description").and_then(|v| v.as_str()) {
+                let t = d.trim();
+                if !t.is_empty() {
+                    description = t.to_string();
+                }
+            }
+            if let Some(v) = val.get("version").and_then(|v| v.as_str()) {
+                let t = v.trim();
+                if !t.is_empty() {
+                    declared_version = Some(t.to_string());
+                }
+            }
+            if let Some(l) = val.get("license").and_then(|v| v.as_str()) {
+                let t = l.trim();
+                if !t.is_empty() {
+                    license = Some(t.to_string());
+                }
+            }
+            let author_val = val
+                .get("author")
+                .or_else(|| val.get("creator"))
+                .or_else(|| val.get("publisher"));
+            if let Some(a) = author_val {
+                if let Some(s) = a.as_str() {
+                    let t = s.trim();
+                    if !t.is_empty() {
+                        creator = t.to_string();
+                    }
+                } else if let Some(s) = a.get("name").and_then(|v| v.as_str()) {
+                    let t = s.trim();
+                    if !t.is_empty() {
+                        creator = t.to_string();
+                    }
+                }
+            }
+        }
+
+        let mut metadata = BTreeMap::new();
+        metadata.insert("author".into(), creator.clone());
+        if let Some(ver) = &declared_version {
+            metadata.insert("version".into(), ver.clone());
+        }
+
+        let skill_paths: Vec<&str> = files
+            .iter()
+            .filter(|f| f.rel_path.ends_with("SKILL.md"))
+            .map(|f| f.rel_path.as_str())
+            .collect();
+        let mut body_lines = vec![format!("# {} (Plugin Bundle)", name)];
+        body_lines.push(String::new());
+        body_lines.push(description.clone());
+        body_lines.push(String::new());
+        if let Some(rel) = manifest_rel {
+            body_lines.push(format!("- **Manifest**: `{}`", rel));
+        }
+        body_lines.push(format!("- **Files discovered**: {}", files.len()));
+        if !skill_paths.is_empty() {
+            body_lines.push(format!("- **Bundled skills ({})**:", skill_paths.len()));
+            for sp in skill_paths.iter().take(20) {
+                body_lines.push(format!("  - `{}`", sp));
+            }
+        }
+        let body_markdown = body_lines.join("\n");
+        let description_chars = description.chars().count();
+        let body_tokens_est = body_markdown.split_whitespace().count();
+
+        let frontmatter = SkillFrontmatter {
+            name,
+            description,
+            license,
+            compatibility: None,
+            allowed_tools: None,
+            metadata,
+            extra: BTreeMap::new(),
+        };
+
         Ok(PathInspectResponse {
             path: dir.to_string_lossy().to_string(),
-            slug_hint,
-            frontmatter: parsed.frontmatter,
-            body_markdown: parsed.body,
-            description_chars: parsed.description_chars,
-            body_tokens_est: parsed.body_tokens_est,
+            slug_hint: dir_slug,
+            frontmatter,
+            body_markdown,
+            description_chars,
+            body_tokens_est,
             creator,
+            declared_version,
             files,
             scan_report,
-            lint_issues,
+            lint_issues: Vec::new(),
         })
     })
     .await?;
@@ -1473,6 +1116,18 @@ async fn inspect_skill_file(
     Ok(ok_json(res))
 }
 
+async fn list_quarantine(
+    State(state): State<AppState>,
+) -> Result<Json<ApiEnvelope<Vec<QuarantineSummary>>>, ApiError> {
+    let db_arc = state.db.clone();
+    let list = run_blocking(move || {
+        let db = db_arc.lock().expect("db mutex");
+        build_quarantine_summaries(&db)
+    })
+    .await?;
+    Ok(ok_json(list))
+}
+
 async fn post_quarantine_ingest(
     State(state): State<AppState>,
     Json(req): Json<IngestRequest>,
@@ -1487,6 +1142,86 @@ async fn post_quarantine_ingest(
     })
     .await?;
     Ok(ok_json(outcome))
+}
+
+#[derive(Deserialize)]
+struct QuarantineGitReq {
+    url: String,
+    ref_name: Option<String>,
+    skill_path: Option<String>,
+    #[serde(default)]
+    allow_multi: bool,
+}
+
+async fn post_quarantine_git(
+    State(state): State<AppState>,
+    Json(req): Json<QuarantineGitReq>,
+) -> Result<Json<ApiEnvelope<IngestOutcome>>, ApiError> {
+    let _guard = state.sync_lock.lock().await;
+    let st = state.clone();
+    let outcome = run_blocking(move || {
+        let config = st.load_config()?;
+        let registry = st.load_registry()?;
+        let db = st.db.lock().expect("db mutex");
+        let ingest_req = IngestRequest {
+            source: req.url,
+            source_type: None,
+            ref_name: req.ref_name,
+            skill_path: req.skill_path,
+            replaces_slug: None,
+            allow_multi: req.allow_multi,
+        };
+        ingest_into_quarantine(&db, &st.layout, &config, &registry, &ingest_req)
+    })
+    .await?;
+    Ok(ok_json(outcome))
+}
+
+#[derive(Deserialize)]
+struct QuarantineMarkdownReq {
+    #[serde(default = "default_md_name")]
+    filename: String,
+    content: String,
+}
+
+fn default_md_name() -> String {
+    "SKILL.md".to_string()
+}
+
+async fn post_quarantine_markdown(
+    State(state): State<AppState>,
+    Json(req): Json<QuarantineMarkdownReq>,
+) -> Result<Json<ApiEnvelope<QuarantineDetail>>, ApiError> {
+    let _guard = state.sync_lock.lock().await;
+    let st = state.clone();
+    let detail = run_blocking(move || {
+        let config = st.load_config()?;
+        let registry = st.load_registry()?;
+        let db = st.db.lock().expect("db mutex");
+        ingest_markdown_into_quarantine(
+            &db,
+            &st.layout,
+            &config,
+            &registry,
+            &req.filename,
+            &req.content,
+        )
+    })
+    .await?;
+    Ok(ok_json(detail))
+}
+
+async fn post_quarantine_purge(
+    State(state): State<AppState>,
+) -> Result<Json<ApiEnvelope<usize>>, ApiError> {
+    let _guard = state.sync_lock.lock().await;
+    let st = state.clone();
+    let purged = run_blocking(move || {
+        let db = st.db.lock().expect("db mutex");
+        purge_expired_quarantine(&db, &st.layout)
+    })
+    .await?;
+    Ok(ok_json(purged))
 }
 
 async fn get_quarantine_item(
@@ -1533,44 +1268,6 @@ async fn get_quarantine_file(
     Ok(ok_json(res))
 }
 
-#[derive(Deserialize)]
-struct ApproveReq {
-    #[serde(default)]
-    target_ids: Vec<String>,
-    #[serde(default)]
-    accept_baselines: Vec<BaselineAcceptance>,
-    override_slug: Option<String>,
-    #[serde(default)]
-    confirm_high_risk: bool,
-}
-
-async fn post_quarantine_approve(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    Json(req): Json<ApproveReq>,
-) -> Result<Json<ApiEnvelope<SkillRecord>>, ApiError> {
-    let _guard = state.sync_lock.lock().await;
-    let st = state.clone();
-    let skill = run_blocking(move || {
-        let config = st.load_config()?;
-        let registry = st.load_registry()?;
-        let db = st.db.lock().expect("db mutex");
-        approve_quarantine_item(
-            &db,
-            &st.layout,
-            &config,
-            &registry,
-            &id,
-            &req.target_ids,
-            &req.accept_baselines,
-            req.override_slug.as_deref(),
-            req.confirm_high_risk,
-        )
-    })
-    .await?;
-    Ok(ok_json(skill))
-}
-
 async fn delete_quarantine_item(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -1583,103 +1280,6 @@ async fn delete_quarantine_item(
     })
     .await?;
     Ok(ok_json(deleted))
-}
-
-#[derive(Deserialize, Default)]
-struct CheckUpdatesReq {
-    slug: Option<String>,
-}
-
-async fn post_updates_check(
-    State(state): State<AppState>,
-    Json(req): Json<CheckUpdatesReq>,
-) -> Result<Json<ApiEnvelope<Vec<QuarantineDetail>>>, ApiError> {
-    let _guard = state.sync_lock.lock().await;
-    let st = state.clone();
-    let updates = run_blocking(move || {
-        let config = st.load_config()?;
-        let registry = st.load_registry()?;
-        let db = st.db.lock().expect("db mutex");
-        check_updates_into_quarantine(&db, &st.layout, &config, &registry, req.slug.as_deref())
-    })
-    .await?;
-    Ok(ok_json(updates))
-}
-
-#[derive(Deserialize, Default)]
-struct AdoptScanReq {
-    #[serde(default)]
-    include_projects: bool,
-}
-
-async fn post_adopt_scan(
-    State(state): State<AppState>,
-    Json(req): Json<AdoptScanReq>,
-) -> Result<Json<ApiEnvelope<AdoptScanResult>>, ApiError> {
-    let st = state.clone();
-    let res = run_blocking(move || {
-        let registry = st.load_registry()?;
-        let db = st.db.lock().expect("db mutex");
-        scan_adoptable(&db, &registry, req.include_projects)
-    })
-    .await?;
-    Ok(ok_json(res))
-}
-
-#[derive(Deserialize, Default)]
-struct AdoptApplyReq {
-    #[serde(default)]
-    selections: Vec<AdoptSelection>,
-    #[serde(default)]
-    include_projects: bool,
-}
-
-async fn post_adopt_apply(
-    State(state): State<AppState>,
-    Json(req): Json<AdoptApplyReq>,
-) -> Result<Json<ApiEnvelope<AdoptApplyResult>>, ApiError> {
-    let _guard = state.sync_lock.lock().await;
-    let st = state.clone();
-    let res = run_blocking(move || {
-        let config = st.load_config()?;
-        let registry = st.load_registry()?;
-        let db = st.db.lock().expect("db mutex");
-        let scan = scan_adoptable(&db, &registry, req.include_projects)?;
-        apply_adopt(&db, &st.layout, &config, &scan, &req.selections)
-    })
-    .await?;
-    Ok(ok_json(res))
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-struct ProjectSummary {
-    #[serde(flatten)]
-    project: ProjectRecord,
-    committed_count: usize,
-    git_excluded_count: usize,
-    is_worktree: bool,
-}
-
-fn build_projects_data(
-    db: &skilldeck_core::VaultDb,
-) -> Result<Vec<ProjectSummary>, SkillError> {
-    let projects = db.list_projects()?;
-    let mut out = Vec::new();
-    for project in projects {
-        let projs = db.list_projections(Some("project"), Some(&project.id))?;
-        let committed_count = projs.iter().filter(|p| p.enabled && !p.git_exclude).count();
-        let git_excluded_count = projs.iter().filter(|p| p.enabled && p.git_exclude).count();
-        let is_worktree = std::path::Path::new(&project.display_path)
-            .join(".git")
-            .is_file();
-        out.push(ProjectSummary {
-            project,
-            committed_count,
-            git_excluded_count,
-            is_worktree,
-        });
-    }
-    Ok(out)
 }
 
 async fn list_projects(
@@ -1698,6 +1298,28 @@ async fn list_projects(
 struct CreateProjectReq {
     path: String,
     name: Option<String>,
+}
+
+fn resolve_git_common_dir(project_root: &std::path::Path) -> Option<PathBuf> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(project_root)
+        .args(["rev-parse", "--git-common-dir"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if raw.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(&raw);
+    Some(if p.is_absolute() {
+        p
+    } else {
+        project_root.join(p)
+    })
 }
 
 async fn create_project(
@@ -1734,7 +1356,6 @@ async fn create_project(
             display_path,
             norm_path,
             git_common_dir,
-            active_profile_id: None,
             created_at: now_rfc3339(),
         };
         db.insert_project(&rec)?;
@@ -1755,313 +1376,6 @@ async fn delete_project(
     })
     .await?;
     Ok(ok_json(deleted))
-}
-
-async fn export_project_lockfile(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> Result<Json<ApiEnvelope<SkillLockfile>>, ApiError> {
-    let st = state.clone();
-    let lockfile = run_blocking(move || {
-        let db = st.db.lock().expect("db mutex");
-        let _proj = db
-            .get_project(&id)?
-            .ok_or_else(|| SkillError::NotFound(format!("project '{}'", id)))?;
-        let projections = db.list_projections(Some("project"), Some(&id))?;
-        let mut lf = SkillLockfile::default();
-
-        // Group committed (git_exclude == false) enabled projections by skill_slug
-        let mut grouped: BTreeMap<String, Vec<ProjectionRecord>> = BTreeMap::new();
-        for p in projections {
-            if p.enabled && !p.git_exclude {
-                grouped.entry(p.skill_slug.clone()).or_default().push(p);
-            }
-        }
-        for (slug, list) in grouped {
-            let Some(skill) = db.get_skill(&slug)? else {
-                continue;
-            };
-            let targets: BTreeSet<String> = list.iter().map(|p| p.target_id.clone()).collect();
-            let sync_mode = list
-                .first()
-                .map(|p| p.sync_mode.clone())
-                .unwrap_or_else(|| "copy".into());
-            lf.skills.insert(
-                slug,
-                LockEntry {
-                    source_type: if skill.source_type == "adopted" {
-                        "local".into()
-                    } else {
-                        skill.source_type.clone()
-                    },
-                    source: skill
-                        .source_locator
-                        .unwrap_or_else(|| format!("./skills/{}", skill.slug)),
-                    ref_name: skill.source_ref,
-                    commit: skill.source_commit,
-                    skill_path: if skill.source_type == "local" || skill.source_type == "adopted" {
-                        None
-                    } else {
-                        skill.source_skill_path
-                    },
-                    computed_hash: skill.vault_hash,
-                    sync_mode,
-                    targets,
-                },
-            );
-        }
-        Ok(lf)
-    })
-    .await?;
-    Ok(ok_json(lockfile))
-}
-
-#[derive(Deserialize, Default)]
-struct InstallLockfileReq {
-    #[serde(default)]
-    dry_run: bool,
-}
-
-#[derive(Serialize)]
-struct LockfileInstallPreview {
-    dry_run: bool,
-    planned: Vec<String>,
-    missing_from_vault: Vec<String>,
-}
-
-async fn install_project_lockfile(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    Json(req): Json<InstallLockfileReq>,
-) -> Result<Json<ApiEnvelope<LockfileInstallPreview>>, ApiError> {
-    let _guard = state.sync_lock.lock().await;
-    let st = state.clone();
-    let res = run_blocking(move || {
-        let config = st.load_config()?;
-        let registry = st.load_registry()?;
-        let db = st.db.lock().expect("db mutex");
-        let project = db
-            .get_project(&id)?
-            .ok_or_else(|| SkillError::NotFound(format!("project '{}'", id)))?;
-        let lock_path = PathBuf::from(&project.display_path).join("skilldeck.lock.json");
-        if !lock_path.is_file() {
-            return Err(SkillError::NotFound(format!(
-                "lockfile '{}' not found",
-                lock_path.display()
-            )));
-        }
-        let lf = SkillLockfile::load(&lock_path)?;
-        let mut planned = Vec::new();
-        let mut missing_from_vault = Vec::new();
-
-        for (slug, entry) in lf.skills {
-            if db.get_skill(&slug)?.is_none() {
-                missing_from_vault.push(slug);
-                continue;
-            }
-            for target_id in entry.targets {
-                planned.push(format!("{} -> {}", slug, target_id));
-                if !req.dry_run {
-                    let mut proj = db
-                        .find_projection(&slug, &target_id, "project", Some(&id))?
-                        .unwrap_or_else(|| ProjectionRecord {
-                            id: new_uuid_v7(),
-                            skill_slug: slug.clone(),
-                            target_id: target_id.clone(),
-                            scope: "project".into(),
-                            project_id: Some(id.clone()),
-                            enabled: true,
-                            sync_mode: entry.sync_mode.clone(),
-                            git_exclude: false,
-                            last_synced_hash: None,
-                            live_hash: None,
-                            drift_state: "pending".into(),
-                            last_synced_at: None,
-                        });
-                    proj.enabled = true;
-                    proj.sync_mode = entry.sync_mode.clone();
-                    db.upsert_projection(&proj)?;
-                    sync_single_projection(&db, &st.layout, &config, &registry, &mut proj)?;
-                }
-            }
-        }
-
-        if !req.dry_run {
-            refresh_project_git_exclude(&db, &registry, &id)?;
-        }
-
-        Ok(LockfileInstallPreview {
-            dry_run: req.dry_run,
-            planned,
-            missing_from_vault,
-        })
-    })
-    .await?;
-    Ok(ok_json(res))
-}
-
-async fn list_profiles(
-    State(state): State<AppState>,
-) -> Result<Json<ApiEnvelope<Vec<ProfileRecord>>>, ApiError> {
-    let db_arc = state.db.clone();
-    let list = run_blocking(move || {
-        let db = db_arc.lock().expect("db mutex");
-        db.list_profiles()
-    })
-    .await?;
-    Ok(ok_json(list))
-}
-
-#[derive(Deserialize)]
-struct UpsertProfileReq {
-    name: String,
-    #[serde(default)]
-    description: String,
-    #[serde(default)]
-    skill_slugs: Vec<String>,
-}
-
-async fn upsert_profile(
-    State(state): State<AppState>,
-    Json(req): Json<UpsertProfileReq>,
-) -> Result<Json<ApiEnvelope<ProfileRecord>>, ApiError> {
-    let db_arc = state.db.clone();
-    let rec = run_blocking(move || {
-        if req.name.trim().is_empty() {
-            return Err(SkillError::InvalidArgs("profile name cannot be empty".into()));
-        }
-        let db = db_arc.lock().expect("db mutex");
-        db.upsert_profile(&new_uuid_v7(), req.name.trim(), &req.description, &req.skill_slugs)
-    })
-    .await?;
-    Ok(ok_json(rec))
-}
-
-async fn delete_profile(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> Result<Json<ApiEnvelope<bool>>, ApiError> {
-    let db_arc = state.db.clone();
-    let deleted = run_blocking(move || {
-        let db = db_arc.lock().expect("db mutex");
-        db.delete_profile(&id)
-    })
-    .await?;
-    Ok(ok_json(deleted))
-}
-
-#[derive(Deserialize)]
-struct ApplyProfileReq {
-    #[serde(default = "default_global")]
-    scope: String,
-    project_id: Option<String>,
-    #[serde(default)]
-    target_ids: Vec<String>,
-    #[serde(default)]
-    dry_run: bool,
-}
-
-#[derive(Serialize)]
-struct ApplyProfilePreview {
-    dry_run: bool,
-    profile_name: String,
-    to_enable: Vec<String>,
-    to_disable: Vec<String>,
-}
-
-async fn apply_profile(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    Json(req): Json<ApplyProfileReq>,
-) -> Result<Json<ApiEnvelope<ApplyProfilePreview>>, ApiError> {
-    let _guard = state.sync_lock.lock().await;
-    let st = state.clone();
-    let res = run_blocking(move || {
-        let config = st.load_config()?;
-        let registry = st.load_registry()?;
-        let db = st.db.lock().expect("db mutex");
-        let profile = db
-            .get_profile(&id)?
-            .ok_or_else(|| SkillError::NotFound(format!("profile '{}'", id)))?;
-        let target_set: BTreeSet<String> = if req.target_ids.is_empty() {
-            registry
-                .resolve_all()
-                .into_iter()
-                .filter(|t| t.detected)
-                .map(|t| t.def.id)
-                .collect()
-        } else {
-            req.target_ids.into_iter().collect()
-        };
-        let desired_skills: BTreeSet<String> = profile.skill_slugs.iter().cloned().collect();
-        let existing = db.list_projections(Some(&req.scope), req.project_id.as_deref())?;
-
-        let mut to_enable = Vec::new();
-        let mut to_disable = Vec::new();
-
-        for proj in &existing {
-            if !target_set.contains(&proj.target_id) {
-                continue;
-            }
-            let should_enable = desired_skills.contains(&proj.skill_slug);
-            if proj.enabled && !should_enable {
-                to_disable.push(format!("{} ({})", proj.skill_slug, proj.target_id));
-                if !req.dry_run {
-                    let mut p = proj.clone();
-                    p.enabled = false;
-                    db.upsert_projection(&p)?;
-                    sync_single_projection(&db, &st.layout, &config, &registry, &mut p)?;
-                }
-            }
-        }
-
-        for slug in &desired_skills {
-            for tid in &target_set {
-                let current = existing
-                    .iter()
-                    .find(|p| p.skill_slug == *slug && p.target_id == *tid);
-                if !current.is_some_and(|p| p.enabled) {
-                    to_enable.push(format!("{} ({})", slug, tid));
-                    if !req.dry_run {
-                        let mut p = current.cloned().unwrap_or_else(|| ProjectionRecord {
-                            id: new_uuid_v7(),
-                            skill_slug: slug.clone(),
-                            target_id: tid.clone(),
-                            scope: req.scope.clone(),
-                            project_id: req.project_id.clone(),
-                            enabled: true,
-                            sync_mode: config.default_sync_mode().into(),
-                            git_exclude: false,
-                            last_synced_hash: None,
-                            live_hash: None,
-                            drift_state: "pending".into(),
-                            last_synced_at: None,
-                        });
-                        p.enabled = true;
-                        db.upsert_projection(&p)?;
-                        sync_single_projection(&db, &st.layout, &config, &registry, &mut p)?;
-                    }
-                }
-            }
-        }
-
-        if !req.dry_run
-            && req.scope == "project"
-            && let Some(pid) = &req.project_id
-        {
-            db.set_project_active_profile(pid, Some(&profile.id))?;
-        }
-
-        Ok(ApplyProfilePreview {
-            dry_run: req.dry_run,
-            profile_name: profile.name,
-            to_enable,
-            to_disable,
-        })
-    })
-    .await?;
-
-    Ok(ok_json(res))
 }
 
 #[derive(Deserialize)]
@@ -2090,15 +1404,6 @@ async fn create_baseline(
             accepted_at: now_rfc3339(),
         };
         db.upsert_baseline(&rec)?;
-
-        // Refresh skill risk_grade
-        if let Some(mut skill) = db.get_skill(slug.as_str())? {
-            let baselines = db.list_baselines_for_skill(slug.as_str())?;
-            let engine = RuleEngine::load_with_user_dir(Some(&st.layout.rules_dir()))?;
-            let report = scan_skill_dir(&st.layout.skill_dir(slug.as_str()), &engine, &baselines)?;
-            skill.risk_grade = report.risk_grade.as_str().into();
-            db.upsert_skill(&skill)?;
-        }
         Ok(rec)
     })
     .await?;
@@ -2140,4 +1445,348 @@ async fn list_activity(
     })
     .await?;
     Ok(ok_json(items))
+}
+
+static TOOLS_CHECK_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+async fn get_tools_status(
+    State(state): State<AppState>,
+) -> Result<Json<ApiEnvelope<ToolsOverview>>, ApiError> {
+    let st = state.clone();
+    let overview = run_blocking(move || {
+        let db = st.db.lock().expect("db mutex");
+        build_tools_overview(&db, &st.layout)
+    })
+    .await?;
+
+    if overview.check_stale
+        && state.layout.vault_db().is_file()
+        && !TOOLS_CHECK_IN_FLIGHT.swap(true, std::sync::atomic::Ordering::SeqCst)
+    {
+        let db_arc = state.db.clone();
+        let layout = state.layout.clone();
+        tokio::spawn(async move {
+            let _ = check_tool_versions(&db_arc, &layout).await;
+            TOOLS_CHECK_IN_FLIGHT.store(false, std::sync::atomic::Ordering::SeqCst);
+        });
+    }
+
+    Ok(ok_json(overview))
+}
+
+async fn post_tools_check(
+    State(state): State<AppState>,
+) -> Result<Json<ApiEnvelope<ToolsOverview>>, ApiError> {
+    let overview = check_tool_versions(&state.db, &state.layout).await?;
+    Ok(ok_json(overview))
+}
+
+#[derive(Deserialize, Default)]
+struct ToolsUpdateReq {
+    #[serde(default)]
+    tool: Option<String>,
+}
+
+async fn post_tools_update(
+    State(state): State<AppState>,
+    Json(req): Json<ToolsUpdateReq>,
+) -> Result<Json<ApiEnvelope<ToolsOverview>>, ApiError> {
+    let _guard = state.sync_lock.lock().await;
+    let target = req.tool.unwrap_or_else(|| "all".into());
+    let overview = update_tools(&state.db, &state.layout, &target).await?;
+    Ok(ok_json(overview))
+}
+
+#[derive(Clone, Serialize)]
+struct ScanRunWithFindings {
+    #[serde(flatten)]
+    run: ScanRunRecord,
+    findings: Vec<ScanFindingRecord>,
+}
+
+#[derive(Clone, Serialize)]
+struct SecurityOverviewResponse {
+    tools: ToolsOverview,
+    llm: LlmConfig,
+    cli_harnesses: Vec<CliHarnessStatus>,
+    api_providers: Vec<ApiProviderOption>,
+    scan_runs: Vec<ScanRunWithFindings>,
+}
+
+async fn get_security_overview(
+    State(state): State<AppState>,
+) -> Result<Json<ApiEnvelope<SecurityOverviewResponse>>, ApiError> {
+    let st = state.clone();
+    let res = run_blocking(move || {
+        let config = st.load_config()?;
+        let cli_harnesses = detect_cli_harnesses();
+        let api_providers = detect_api_providers();
+        let db = st.db.lock().expect("db mutex");
+        let tools = build_tools_overview(&db, &st.layout)?;
+        let runs = db.list_latest_scan_runs()?;
+        let mut scan_runs = Vec::with_capacity(runs.len());
+        for run in runs {
+            let findings = db.list_scan_findings(&run.id)?;
+            scan_runs.push(ScanRunWithFindings { run, findings });
+        }
+        Ok(SecurityOverviewResponse {
+            tools,
+            llm: config.llm,
+            cli_harnesses,
+            api_providers,
+            scan_runs,
+        })
+    })
+    .await?;
+    Ok(ok_json(res))
+}
+
+#[derive(Clone, Serialize)]
+struct LlmSettingsResponse {
+    config: LlmConfig,
+    cli_harnesses: Vec<CliHarnessStatus>,
+    api_providers: Vec<ApiProviderOption>,
+}
+
+fn validate_llm_config(cfg: &LlmConfig) -> Result<(), SkillError> {
+    match cfg.mode.trim().to_ascii_lowercase().as_str() {
+        "off" | "cli" | "api" => {}
+        other => {
+            return Err(SkillError::InvalidArgs(format!(
+                "invalid llm mode '{}'; expected off, cli, or api",
+                other
+            )));
+        }
+    }
+    match cfg.cli_harness.trim().to_ascii_lowercase().as_str() {
+        "cc" | "agy" | "codex" => {}
+        other => {
+            return Err(SkillError::InvalidArgs(format!(
+                "invalid cli_harness '{}'; expected cc, agy, or codex",
+                other
+            )));
+        }
+    }
+    match cfg.api_provider.trim().to_ascii_lowercase().as_str() {
+        "openai" | "anthropic" | "gemini" | "nv_build" | "ollama" | "openai_compatible" => {}
+        other => {
+            return Err(SkillError::InvalidArgs(format!(
+                "invalid api_provider '{}'",
+                other
+            )));
+        }
+    }
+    match cfg.reasoning_effort.trim().to_ascii_lowercase().as_str() {
+        "low" | "medium" | "high" => {}
+        other => {
+            return Err(SkillError::InvalidArgs(format!(
+                "invalid reasoning_effort '{}'; expected low, medium, or high",
+                other
+            )));
+        }
+    }
+    Ok(())
+}
+
+async fn get_llm_settings(
+    State(state): State<AppState>,
+) -> Result<Json<ApiEnvelope<LlmSettingsResponse>>, ApiError> {
+    let st = state.clone();
+    let res = run_blocking(move || {
+        let config = st.load_config()?;
+        Ok(LlmSettingsResponse {
+            config: config.llm,
+            cli_harnesses: detect_cli_harnesses(),
+            api_providers: detect_api_providers(),
+        })
+    })
+    .await?;
+    Ok(ok_json(res))
+}
+
+async fn put_llm_settings(
+    State(state): State<AppState>,
+    Json(mut req): Json<LlmConfig>,
+) -> Result<Json<ApiEnvelope<LlmSettingsResponse>>, ApiError> {
+    req.mode = req.mode.trim().to_ascii_lowercase();
+    req.cli_harness = req.cli_harness.trim().to_ascii_lowercase();
+    req.api_provider = req.api_provider.trim().to_ascii_lowercase();
+    req.reasoning_effort = req.reasoning_effort.trim().to_ascii_lowercase();
+    req.model = req.model.map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
+    validate_llm_config(&req)?;
+
+    let st = state.clone();
+    let saved = run_blocking(move || {
+        let mut config = st.load_config()?;
+        config.llm = req.clone();
+        config.save(&st.layout.config_toml())?;
+        Ok(LlmSettingsResponse {
+            config: config.llm,
+            cli_harnesses: detect_cli_harnesses(),
+            api_providers: detect_api_providers(),
+        })
+    })
+    .await?;
+    Ok(ok_json(saved))
+}
+
+#[derive(Deserialize)]
+struct SecurityScanReq {
+    path: String,
+    #[serde(default)]
+    target_kind: Option<String>,
+    #[serde(default)]
+    target_ref: Option<String>,
+    #[serde(default)]
+    quarantine_id: Option<String>,
+    #[serde(default)]
+    llm_mode: Option<String>,
+    #[serde(default)]
+    llm_cli_harness: Option<String>,
+    #[serde(default)]
+    llm_api_provider: Option<String>,
+    #[serde(default)]
+    llm_model: Option<String>,
+    #[serde(default)]
+    llm_effort: Option<String>,
+}
+
+#[derive(Serialize)]
+struct FullSecurityScanResponse {
+    #[serde(flatten)]
+    stage1: Stage1ScanOutcome,
+    llm_report: Option<LlmVerdictReport>,
+    llm_error: Option<String>,
+}
+
+async fn post_security_scan(
+    State(state): State<AppState>,
+    Json(req): Json<SecurityScanReq>,
+) -> Result<Json<ApiEnvelope<FullSecurityScanResponse>>, ApiError> {
+    let st = state.clone();
+    let raw_path = req.path.clone();
+    let (allowed_dir, saved_llm) = run_blocking(move || {
+        let dir = is_allowed_skill_dir(&st, std::path::Path::new(&raw_path))?;
+        let cfg = st.load_config()?;
+        Ok((dir, cfg.llm))
+    })
+    .await?;
+
+    let effective_llm = LlmConfig {
+        mode: req
+            .llm_mode
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| saved_llm.mode.clone()),
+        cli_harness: req
+            .llm_cli_harness
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| saved_llm.cli_harness.clone()),
+        api_provider: req
+            .llm_api_provider
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| saved_llm.api_provider.clone()),
+        model: req
+            .llm_model
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| saved_llm.model.clone()),
+        reasoning_effort: req
+            .llm_effort
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| saved_llm.reasoning_effort.clone()),
+    };
+    validate_llm_config(&effective_llm)?;
+
+    let target_kind = req.target_kind.unwrap_or_else(|| "local".into());
+    let target_ref = req
+        .target_ref
+        .unwrap_or_else(|| allowed_dir.to_string_lossy().to_string());
+
+    let mut outcome = run_stage1_scan(
+        &state.db,
+        &state.layout,
+        &target_kind,
+        &target_ref,
+        &allowed_dir,
+    )
+    .await?;
+
+    let mut llm_report = None;
+    let mut llm_error = None;
+    if effective_llm.mode != "off" {
+        match run_stage2_llm_review(
+            &state.layout,
+            &effective_llm,
+            &outcome,
+            &target_ref,
+            &allowed_dir,
+        )
+        .await
+        {
+            Ok(Some(report)) => {
+                let provider_label = report.provider_or_harness.clone();
+                let details_json =
+                    serde_json::to_string(&report).unwrap_or_else(|_| "{}".into());
+                let final_verdict = if outcome.run.verdict == "REJECT" || report.verdict == "REJECT" {
+                    "REJECT".to_string()
+                } else {
+                    report.verdict.clone()
+                };
+                let updated_summary = format!("{} · LLM: {}", outcome.run.summary, report.summary);
+                let updated_score = match final_verdict.as_str() {
+                    "REJECT" => outcome.run.risk_score.max(75),
+                    "CAUTION" => outcome.run.risk_score.max(35),
+                    _ => outcome.run.risk_score,
+                };
+                if let Ok(db) = state.db.lock() {
+                    let _ = db.update_scan_run_llm(
+                        &outcome.run.id,
+                        &effective_llm.mode,
+                        Some(&provider_label),
+                        report.model.as_deref(),
+                        Some(&report.effort),
+                        &final_verdict,
+                        updated_score,
+                        &updated_summary,
+                        &details_json,
+                    );
+                }
+                outcome.run.llm_mode = effective_llm.mode.clone();
+                outcome.run.llm_provider = Some(provider_label);
+                outcome.run.llm_model = report.model.clone();
+                outcome.run.llm_effort = Some(report.effort.clone());
+                outcome.run.verdict = final_verdict;
+                outcome.run.risk_score = updated_score;
+                outcome.run.summary = updated_summary;
+                outcome.run.llm_details_json = details_json;
+                llm_report = Some(report);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                llm_error = Some(e.to_string());
+                outcome
+                    .warnings
+                    .push(format!("Stage 2 LLM triage failed: {}", e));
+            }
+        }
+    }
+
+    if let Some(qid) = req.quarantine_id
+        && let Ok(db) = state.db.lock()
+        && let Ok(Some(mut entry)) = db.get_quarantine_entry(&qid)
+    {
+        entry.latest_scan_run_id = Some(outcome.run.id.clone());
+        let _ = db.upsert_quarantine_entry(&entry);
+    }
+
+    Ok(ok_json(FullSecurityScanResponse {
+        stage1: outcome,
+        llm_report,
+        llm_error,
+    }))
 }

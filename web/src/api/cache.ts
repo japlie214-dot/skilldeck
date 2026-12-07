@@ -1,6 +1,6 @@
 import type { WorkbenchSnapshot } from './types';
 
-const STORAGE_PREFIX = 'skilldeck:workbench:v2:';
+const STORAGE_PREFIX = 'skilldeck:workbench:v3:';
 
 export function workbenchCacheKey(scope: 'global' | 'project', projectId: string | null): string {
   return scope === 'project' && projectId
@@ -18,13 +18,12 @@ export function loadCachedWorkbench(
     const parsed = JSON.parse(raw) as WorkbenchSnapshot;
     if (
       !parsed ||
-      !parsed.matrix ||
       !parsed.health ||
-      !parsed.adopt_scan ||
+      !Array.isArray(parsed.targets) ||
+      !parsed.independent ||
       !parsed.plugins ||
       !Array.isArray(parsed.quarantine) ||
       !Array.isArray(parsed.projects) ||
-      !Array.isArray(parsed.profiles) ||
       !Array.isArray(parsed.groups)
     ) {
       return null;

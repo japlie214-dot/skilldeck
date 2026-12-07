@@ -1,9 +1,7 @@
 import type {
-  AdoptConflictGroup,
-  AdoptReadyGroup,
-  MatrixSkillRow,
+  IndependentSkillEntry,
+  PluginBundleEntry,
   PluginSkillEntry,
-  ProjectionRecord,
   RiskGrade,
   SecurityFinding,
   SkillGroupRecord,
@@ -12,13 +10,14 @@ import type {
 
 export type GroupByMode =
   | 'custom'
+  | 'plugin'
   | 'creator'
   | 'origin'
   | 'runtime'
   | 'risk'
   | 'none';
 
-export type SkillOriginKind = 'vault' | 'local' | 'local_conflict' | 'plugin' | 'builtin';
+export type SkillOriginKind = 'local' | 'plugin' | 'builtin';
 
 const LEGACY_TOKEN_TO_HEX: Record<string, string> = {
   violet: '#8b5cf6',
@@ -51,13 +50,8 @@ const CONTRAST_CANDIDATES: string[] = [
 ];
 
 const ORIGIN_HEX: Record<string, string> = {
-  'In Vault': '#10b981',
-  'In Vault + Plugin': '#06b6d4',
-  'In Vault + Local': '#14b8a6',
-  Local: '#f59e0b',
-  'Local + Plugin': '#f97316',
-  Conflict: '#ef4444',
-  'Conflict + Plugin': '#ef4444',
+  Independent: '#f59e0b',
+  'Independent + Plugin': '#06b6d4',
   Plugin: '#3b82f6',
   'Built-in': '#8b5cf6',
 };
@@ -102,16 +96,11 @@ function perceptualDistance(hexA: string, hexB: string): number {
   const dr = r1 - r2;
   const dg = g1 - g2;
   const db = b1 - b2;
-  // Redmean perceptual color distance formula
   return Math.sqrt(
     (2 + rMean / 256) * dr * dr + 4 * dg * dg + (2 + (255 - rMean) / 256) * db * db,
   );
 }
 
-/**
- * Picks the single color from the palette that maximizes the minimum perceptual distance
- * against every color already assigned to existing groups.
- */
 export function pickMostContrastingColor(usedHexColors: string[]): string {
   const normalized = usedHexColors
     .map((c) => resolveHexColor(c, ''))
@@ -136,13 +125,29 @@ export function pickMostContrastingColor(usedHexColors: string[]): string {
 }
 
 export interface UnifiedTargetCell {
-  interactive: boolean;
-  projection?: ProjectionRecord;
-  staticLabel?: string;
-  staticTone?: 'local' | 'plugin' | 'disabled' | 'builtin';
+  staticLabel: string;
+  staticTone: 'local' | 'plugin' | 'disabled' | 'builtin';
+  versionTag?: string | null;
   localPath?: string;
-  coLocatedLabel?: string;
-  coLocatedTone?: 'local' | 'plugin' | 'disabled' | 'builtin';
+}
+
+export interface SkillSourceCopy {
+  kind: SkillOriginKind;
+  runtime: string;
+  targetId: string;
+  qualifier: string;
+  version: string | null;
+  hash: string;
+  path: string;
+  modifiedAt: string | null;
+  enabled: boolean;
+  marketplace?: string | null;
+  repository?: string | null;
+  license?: string | null;
+  compatibility?: string | null;
+  pluginId?: string;
+  pluginName?: string;
+  pluginRoot?: string;
 }
 
 export interface UnifiedSkillRow {
@@ -156,8 +161,12 @@ export interface UnifiedSkillRow {
   description: string;
   creator: string;
   runtimeLabel: string;
+  declaredVersion: string | null;
   copyCount: number;
+  hasVersionDrift: boolean;
   hasHashDivergence: boolean;
+  pluginGroupName: string | null;
+  pluginBundles: PluginBundleEntry[];
   customGroup: string | null;
   customColorHex: string | null;
   descriptionChars: number;
@@ -165,14 +174,10 @@ export interface UnifiedSkillRow {
   riskGrade: RiskGrade;
   findings: SecurityFinding[];
   primaryPath: string | null;
-  vaultMatchesHash: boolean;
-  alreadyInVault: boolean;
   overlapWarnings: string[];
   targetCells: Record<string, UnifiedTargetCell>;
-  vaultRow?: MatrixSkillRow;
-  localReady?: AdoptReadyGroup;
-  localConflict?: AdoptConflictGroup;
-  pluginEntry?: PluginSkillEntry;
+  copies: SkillSourceCopy[];
+  independentEntries: IndependentSkillEntry[];
   pluginEntries: PluginSkillEntry[];
 }
 
@@ -180,14 +185,14 @@ export const RUNTIME_DISPLAY: Record<string, string> = {
   'claude-desktop': 'Claude Desktop',
   'claude-code': 'Claude Code',
   antigravity: 'Antigravity',
+  codex: 'Codex CLI',
+  cursor: 'Cursor',
 };
 
 const ORIGIN_PRIORITY: Record<SkillOriginKind, number> = {
-  vault: 0,
-  local_conflict: 1,
-  local: 2,
-  plugin: 3,
-  builtin: 4,
+  local: 0,
+  plugin: 1,
+  builtin: 2,
 };
 
 const RISK_RANK: Record<RiskGrade, number> = {
@@ -200,7 +205,7 @@ const RISK_RANK: Record<RiskGrade, number> = {
 
 function runtimeToTargetId(runtime: string): string {
   if (runtime === 'claude-desktop' || runtime === 'claude-code') return 'claude';
-  if (runtime === 'antigravity') return 'antigravity';
+  if (runtime === 'codex') return 'universal_agents';
   return runtime;
 }
 
@@ -246,53 +251,18 @@ function mergeTargetCell(
     targetMap[targetId] = { ...incoming };
     return;
   }
-  if (existing.interactive) {
-    if (!incoming.interactive && incoming.staticLabel) {
-      if (
-        !existing.coLocatedLabel ||
-        staticTonePriority(incoming.staticTone) > staticTonePriority(existing.coLocatedTone)
-      ) {
-        existing.coLocatedLabel = incoming.staticLabel;
-        existing.coLocatedTone = incoming.staticTone;
-      }
-    }
-    return;
-  }
-  if (incoming.interactive) {
-    targetMap[targetId] = {
-      ...incoming,
-      coLocatedLabel: existing.staticLabel ?? incoming.coLocatedLabel,
-      coLocatedTone: existing.staticTone ?? incoming.coLocatedTone,
-    };
-    return;
-  }
-  // Prefer local/conflict over plugin, and enabled plugin over disabled
-  const existingConflict = existing.staticLabel === 'conflict' ? 1 : 0;
-  const incomingConflict = incoming.staticLabel === 'conflict' ? 1 : 0;
-  if (
-    incomingConflict > existingConflict ||
-    (incomingConflict === existingConflict &&
-      staticTonePriority(incoming.staticTone) > staticTonePriority(existing.staticTone))
-  ) {
+  if (staticTonePriority(incoming.staticTone) > staticTonePriority(existing.staticTone)) {
     targetMap[targetId] = { ...incoming };
   }
 }
 
 function formatMergedOriginLabel(origins: SkillOriginKind[]): string {
-  const hasVault = origins.includes('vault');
-  const hasConflict = origins.includes('local_conflict');
   const hasLocal = origins.includes('local');
   const hasPlugin = origins.includes('plugin');
   const hasBuiltin = origins.includes('builtin');
 
-  if (hasVault) {
-    if (hasConflict) return 'In Vault + Local';
-    if (hasLocal) return 'In Vault + Local';
-    if (hasPlugin || hasBuiltin) return 'In Vault + Plugin';
-    return 'In Vault';
-  }
-  if (hasConflict) return hasPlugin || hasBuiltin ? 'Conflict + Plugin' : 'Conflict';
-  if (hasLocal) return hasPlugin || hasBuiltin ? 'Local + Plugin' : 'Local';
+  if (hasLocal && (hasPlugin || hasBuiltin)) return 'Independent + Plugin';
+  if (hasLocal) return 'Independent';
   if (hasPlugin) return 'Plugin';
   return 'Built-in';
 }
@@ -309,16 +279,10 @@ interface CandidateRow {
   bodyTokensEst: number;
   riskGrade: RiskGrade;
   findings: SecurityFinding[];
-  primaryPath: string | null;
-  vaultMatchesHash: boolean;
-  alreadyInVault: boolean;
-  overlapWarnings: string[];
+  primaryPath: string;
   targetCells: Record<string, UnifiedTargetCell>;
-  hashes: string[];
-  copyCount: number;
-  vaultRow?: MatrixSkillRow;
-  localReady?: AdoptReadyGroup;
-  localConflict?: AdoptConflictGroup;
+  copy: SkillSourceCopy;
+  independentEntry?: IndependentSkillEntry;
   pluginEntry?: PluginSkillEntry;
 }
 
@@ -332,31 +296,29 @@ function mergeCandidates(
   candidates: CandidateRow[],
   groupMap: Map<string, SkillGroupRecord>,
   groupHexMap: Map<string, string>,
+  bundleMap: Map<string, PluginBundleEntry>,
+  overlapMap: Map<string, string[]>,
 ): UnifiedSkillRow {
   const sorted = [...candidates].sort(
-    (a, b) =>
-      candidatePriority(a) - candidatePriority(b) ||
-      a.itemKey.localeCompare(b.itemKey),
+    (a, b) => candidatePriority(a) - candidatePriority(b) || a.itemKey.localeCompare(b.itemKey),
   );
   const lead = sorted[0];
 
   const sourceKeys: string[] = [];
   const originSet = new Set<SkillOriginKind>();
   const runtimeSet = new Set<string>();
-  const overlapSet = new Set<string>();
   const hashSet = new Set<string>();
+  const versionSet = new Set<string>();
   const findingSeen = new Set<string>();
   const findings: SecurityFinding[] = [];
   const targetCells: Record<string, UnifiedTargetCell> = {};
+  const copies: SkillSourceCopy[] = [];
+  const independentEntries: IndependentSkillEntry[] = [];
   const pluginEntries: PluginSkillEntry[] = [];
+  const pluginBundles: PluginBundleEntry[] = [];
+  const seenBundleKeys = new Set<string>();
 
-  let vaultRow: MatrixSkillRow | undefined;
-  let localReady: AdoptReadyGroup | undefined;
-  let localConflict: AdoptConflictGroup | undefined;
   let maxRisk: RiskGrade = lead.riskGrade;
-  let totalCopies = 0;
-  let vaultMatchesHash = true;
-  let alreadyInVault = false;
 
   for (const c of sorted) {
     if (!sourceKeys.includes(c.itemKey)) sourceKeys.push(c.itemKey);
@@ -364,11 +326,9 @@ function mergeCandidates(
     for (const rt of c.runtimeParts) {
       if (rt) runtimeSet.add(rt);
     }
-    for (const ow of c.overlapWarnings) overlapSet.add(ow);
-    for (const h of c.hashes) {
-      if (h) hashSet.add(h);
-    }
-    totalCopies += c.copyCount;
+    if (c.copy.hash) hashSet.add(c.copy.hash);
+    if (c.copy.version) versionSet.add(c.copy.version);
+    copies.push(c.copy);
 
     if (RISK_RANK[c.riskGrade] > RISK_RANK[maxRisk]) {
       maxRisk = c.riskGrade;
@@ -383,13 +343,16 @@ function mergeCandidates(
     for (const [tid, cell] of Object.entries(c.targetCells)) {
       mergeTargetCell(targetCells, tid, cell);
     }
-
-    if (c.vaultRow && !vaultRow) vaultRow = c.vaultRow;
-    if (c.localReady && !localReady) localReady = c.localReady;
-    if (c.localConflict && !localConflict) localConflict = c.localConflict;
-    if (c.pluginEntry) pluginEntries.push(c.pluginEntry);
-    if (c.alreadyInVault) alreadyInVault = true;
-    if (!c.vaultMatchesHash) vaultMatchesHash = false;
+    if (c.independentEntry) independentEntries.push(c.independentEntry);
+    if (c.pluginEntry) {
+      pluginEntries.push(c.pluginEntry);
+      const bk = `${c.pluginEntry.runtime}:${c.pluginEntry.plugin_id}`;
+      const bundle = bundleMap.get(bk);
+      if (bundle && !seenBundleKeys.has(bk)) {
+        seenBundleKeys.add(bk);
+        pluginBundles.push(bundle);
+      }
+    }
   }
 
   pluginEntries.sort(
@@ -407,11 +370,9 @@ function mergeCandidates(
   const canonicalItemKey =
     sorted.length === 1
       ? lead.itemKey
-      : primaryKind === 'vault'
-        ? `vault:${lead.slug}`
-        : primaryKind === 'local' || primaryKind === 'local_conflict'
-          ? `local:${lead.slug}`
-          : `skill:${normalizeIdentityPart(lead.slug)}::${fnv1aHex(normalizeIdentityPart(lead.creator))}`;
+      : primaryKind === 'local' && sorted.every((c) => c.kind === 'local')
+        ? `local:${lead.slug}`
+        : `skill:${normalizeIdentityPart(lead.slug)}::${fnv1aHex(normalizeIdentityPart(lead.creator))}`;
 
   let grp = groupMap.get(canonicalItemKey);
   if (!grp) {
@@ -424,10 +385,14 @@ function mergeCandidates(
     }
   }
 
-  const hasHashDivergence =
-    hashSet.size > 1 ||
-    originSet.has('local_conflict') ||
-    (Boolean(vaultRow) && pluginEntries.some((p) => !p.vault_matches_hash));
+  const versions = Array.from(versionSet);
+  const hasVersionDrift = versions.length > 1;
+  const hasHashDivergence = !hasVersionDrift && hashSet.size > 1;
+  const declaredVersion =
+    versions.length === 1 ? versions[0] : versions.length > 1 ? versions.join(' / ') : null;
+
+  const pluginGroupName =
+    pluginEntries.length > 0 ? pluginEntries[0].plugin_name : null;
 
   return {
     itemKey: canonicalItemKey,
@@ -440,8 +405,12 @@ function mergeCandidates(
     description: lead.description,
     creator: lead.creator,
     runtimeLabel: Array.from(runtimeSet).join(', '),
-    copyCount: totalCopies,
+    declaredVersion,
+    copyCount: copies.length,
+    hasVersionDrift,
     hasHashDivergence,
+    pluginGroupName,
+    pluginBundles,
     customGroup: grp?.group_name ?? null,
     customColorHex: grp
       ? groupHexMap.get(grp.group_name) ?? resolveHexColor(grp.color_key, grp.group_name)
@@ -451,14 +420,10 @@ function mergeCandidates(
     riskGrade: maxRisk,
     findings,
     primaryPath: lead.primaryPath,
-    vaultMatchesHash: vaultRow ? pluginEntries.every((p) => p.vault_matches_hash) : vaultMatchesHash,
-    alreadyInVault: Boolean(vaultRow) || alreadyInVault,
-    overlapWarnings: Array.from(overlapSet),
+    overlapWarnings: overlapMap.get(lead.slug) ?? [],
     targetCells,
-    vaultRow,
-    localReady,
-    localConflict,
-    pluginEntry: pluginEntries[0],
+    copies,
+    independentEntries,
     pluginEntries,
   };
 }
@@ -474,122 +439,93 @@ export function normalizeWorkbenchRows(snapshot: WorkbenchSnapshot | null): Unif
     }
   }
 
-  const homeBase = snapshot.health?.home?.replace(/[\\/]+$/, '') ?? '';
+  const bundleMap = new Map<string, PluginBundleEntry>();
+  for (const b of snapshot.plugins?.bundles ?? []) {
+    bundleMap.set(b.key, b);
+  }
+
+  const overlapMap = new Map<string, string[]>();
+  for (const ov of snapshot.trigger_overlaps ?? []) {
+    const pct = Math.round(ov.similarity * 100);
+    const listA = overlapMap.get(ov.skill_a) ?? [];
+    listA.push(`Overlaps with ${ov.skill_b} (${pct}%)`);
+    overlapMap.set(ov.skill_a, listA);
+    const listB = overlapMap.get(ov.skill_b) ?? [];
+    listB.push(`Overlaps with ${ov.skill_a} (${pct}%)`);
+    overlapMap.set(ov.skill_b, listB);
+  }
+
   const candidates: CandidateRow[] = [];
 
-  // 1. Vault canonical skills
-  for (const r of snapshot.matrix.rows) {
-    const targetCells: Record<string, UnifiedTargetCell> = {};
-    for (const [tid, proj] of Object.entries(r.projections)) {
-      targetCells[tid] = { interactive: true, projection: proj };
-    }
-    candidates.push({
-      itemKey: `vault:${r.skill.slug}`,
-      kind: 'vault',
-      slug: r.skill.slug,
-      displayName: r.skill.display_name,
-      description: r.skill.description,
-      creator: r.creator || 'You (Vault)',
-      runtimeParts: ['Managed Vault'],
-      descriptionChars: r.skill.description_chars,
-      bodyTokensEst: r.skill.body_tokens_est,
-      riskGrade: r.skill.risk_grade,
-      findings: [],
-      primaryPath: homeBase ? `${homeBase}\\store\\${r.skill.slug}` : null,
-      vaultMatchesHash: true,
-      alreadyInVault: true,
-      overlapWarnings: r.overlap_warnings,
-      targetCells,
-      hashes: r.skill.vault_hash ? [r.skill.vault_hash] : [],
-      copyCount: 1,
-      vaultRow: r,
-    });
-  }
-
-  // 2. Unmanaged local skills ready to adopt
-  for (const g of snapshot.adopt_scan.ready) {
-    const primary = g.instances[0];
-    if (!primary) continue;
-    const targetCells: Record<string, UnifiedTargetCell> = {};
-    for (const inst of g.instances) {
-      targetCells[inst.target_id] = {
-        interactive: false,
-        staticLabel: 'local',
+  // 1. Independent standalone skills across harnesses
+  for (const ind of snapshot.independent?.skills ?? []) {
+    const targetCells: Record<string, UnifiedTargetCell> = {
+      [ind.target_id]: {
+        staticLabel: ind.declared_version ? `v${ind.declared_version}` : 'local',
         staticTone: 'local',
-        localPath: inst.path,
-      };
-    }
+        versionTag: ind.declared_version,
+        localPath: ind.path,
+      },
+    };
     candidates.push({
-      itemKey: `local:${g.slug}`,
+      itemKey: `local:${ind.target_id}:${ind.slug}`,
       kind: 'local',
-      slug: g.slug,
-      displayName: primary.display_name,
-      description: primary.description,
-      creator: primary.creator || 'You (Local)',
-      runtimeParts: g.instances.map((i) => i.target_label),
-      descriptionChars: primary.description_chars || primary.description.length,
-      bodyTokensEst: primary.body_tokens_est,
-      riskGrade: primary.risk_grade || 'clean',
-      findings: primary.findings ?? [],
-      primaryPath: primary.path,
-      vaultMatchesHash: false,
-      alreadyInVault: g.already_in_vault,
-      overlapWarnings: g.overlap_warnings,
+      slug: ind.slug,
+      displayName: ind.display_name,
+      description: ind.description,
+      creator: ind.creator || 'You (Local)',
+      runtimeParts: [ind.target_label],
+      descriptionChars: ind.description_chars || ind.description.length,
+      bodyTokensEst: ind.body_tokens_est,
+      riskGrade: ind.risk_grade || 'clean',
+      findings: ind.findings ?? [],
+      primaryPath: ind.path,
       targetCells,
-      hashes: g.instances.map((i) => i.hash).filter(Boolean),
-      copyCount: g.instances.length,
-      localReady: g,
+      copy: {
+        kind: 'local',
+        runtime: ind.target_label,
+        targetId: ind.target_id,
+        qualifier: ind.target_label,
+        version: ind.declared_version ?? null,
+        hash: ind.content_hash,
+        path: ind.path,
+        modifiedAt: ind.modified_at ?? null,
+        enabled: true,
+      },
+      independentEntry: ind,
     });
   }
 
-  // 3. Unmanaged divergent local conflicts
-  for (const c of snapshot.adopt_scan.conflicts) {
-    const primary = c.instances[0];
-    if (!primary) continue;
-    const targetCells: Record<string, UnifiedTargetCell> = {};
-    for (const inst of c.instances) {
-      targetCells[inst.target_id] = {
-        interactive: false,
-        staticLabel: 'conflict',
-        staticTone: 'local',
-        localPath: inst.path,
-      };
-    }
-    candidates.push({
-      itemKey: `local:${c.slug}`,
-      kind: 'local_conflict',
-      slug: c.slug,
-      displayName: primary.display_name,
-      description: primary.description,
-      creator: primary.creator || 'You (Local)',
-      runtimeParts: c.instances.map((i) => i.target_label),
-      descriptionChars: primary.description_chars || primary.description.length,
-      bodyTokensEst: primary.body_tokens_est,
-      riskGrade: primary.risk_grade || 'clean',
-      findings: primary.findings ?? [],
-      primaryPath: primary.path,
-      vaultMatchesHash: false,
-      alreadyInVault: false,
-      overlapWarnings: c.overlap_warnings,
-      targetCells,
-      hashes: c.instances.map((i) => i.hash).filter(Boolean),
-      copyCount: c.instances.length,
-      localConflict: c,
-    });
-  }
-
-  // 4. Plugin & Built-in skills
-  for (const p of snapshot.plugins.skills) {
+  // 2. Plugin & Built-in skills across harnesses
+  for (const p of snapshot.plugins?.skills ?? []) {
     const isBuiltin = p.plugin_id === 'antigravity-builtin';
     const targetId = runtimeToTargetId(p.runtime);
+    const version = p.declared_version ?? p.plugin_version ?? null;
+    const tone: UnifiedTargetCell['staticTone'] = isBuiltin
+      ? 'builtin'
+      : p.enabled
+        ? 'plugin'
+        : 'disabled';
+    const staticLabel = isBuiltin
+      ? 'built-in'
+      : !p.enabled
+        ? 'disabled'
+        : version
+          ? `v${version}`
+          : 'plugin';
+
     const targetCells: Record<string, UnifiedTargetCell> = {
       [targetId]: {
-        interactive: false,
-        staticLabel: isBuiltin ? 'built-in' : p.enabled ? 'plugin' : 'disabled',
-        staticTone: isBuiltin ? 'builtin' : p.enabled ? 'plugin' : 'disabled',
+        staticLabel,
+        staticTone: tone,
+        versionTag: version,
         localPath: p.skill_dir,
       },
     };
+    const qualifier = p.plugin_id.includes('@')
+      ? p.plugin_id.split('@')[1]?.trim() ?? p.plugin_name
+      : p.plugin_name;
+
     candidates.push({
       itemKey: `plugin:${p.runtime}:${p.plugin_id}:${p.skill_slug}`,
       kind: isBuiltin ? 'builtin' : 'plugin',
@@ -603,18 +539,30 @@ export function normalizeWorkbenchRows(snapshot: WorkbenchSnapshot | null): Unif
       riskGrade: p.risk_grade,
       findings: p.findings ?? [],
       primaryPath: p.skill_dir,
-      vaultMatchesHash: p.vault_matches_hash,
-      alreadyInVault: p.already_in_vault,
-      overlapWarnings: [],
       targetCells,
-      hashes: p.content_hash ? [p.content_hash] : [],
-      copyCount: 1,
+      copy: {
+        kind: isBuiltin ? 'builtin' : 'plugin',
+        runtime: p.runtime,
+        targetId,
+        qualifier,
+        version,
+        hash: p.content_hash,
+        path: p.skill_dir,
+        modifiedAt: p.modified_at ?? null,
+        enabled: p.enabled,
+        marketplace: p.marketplace,
+        repository: p.repository,
+        license: p.license,
+        compatibility: p.compatibility,
+        pluginId: p.plugin_id,
+        pluginName: p.plugin_name,
+        pluginRoot: p.plugin_root,
+      },
       pluginEntry: p,
     });
   }
 
-  // Merge candidates strictly by normalized (slug, creator) so same-slug/different-creator
-  // and different-slug/same-creator never collide.
+  // Merge strictly by normalized (slug, creator)
   const mergedBuckets = new Map<string, CandidateRow[]>();
   for (const c of candidates) {
     const key = buildSlugCreatorMergeKey(c.slug, c.creator);
@@ -624,7 +572,7 @@ export function normalizeWorkbenchRows(snapshot: WorkbenchSnapshot | null): Unif
   }
 
   return Array.from(mergedBuckets.values()).map((group) =>
-    mergeCandidates(group, groupMap, groupHexMap),
+    mergeCandidates(group, groupMap, groupHexMap, bundleMap, overlapMap),
   );
 }
 
@@ -632,6 +580,7 @@ export interface SkillGroupBucket {
   key: string;
   label: string;
   colorHex: string | null;
+  pluginBundle?: PluginBundleEntry;
   rows: UnifiedSkillRow[];
 }
 
@@ -647,6 +596,7 @@ function colorForBucket(
     const explicit = list.find((i) => i.customColorHex)?.customColorHex;
     return explicit ?? CONTRAST_CANDIDATES[fallbackIndex % CONTRAST_CANDIDATES.length];
   }
+  if (mode === 'plugin' && label === 'Independent Skills') return '#f59e0b';
   if (mode === 'origin') return ORIGIN_HEX[label] ?? hashPaletteHex(label);
   if (mode === 'risk') return RISK_HEX[label] ?? hashPaletteHex(label);
   return CONTRAST_CANDIDATES[fallbackIndex % CONTRAST_CANDIDATES.length];
@@ -671,6 +621,9 @@ export function groupUnifiedRows(rows: UnifiedSkillRow[], mode: GroupByMode): Sk
       case 'custom':
         key = r.customGroup || 'Ungrouped';
         break;
+      case 'plugin':
+        key = r.pluginGroupName || 'Independent Skills';
+        break;
       case 'creator':
         key = r.creator || 'Unknown';
         break;
@@ -693,6 +646,13 @@ export function groupUnifiedRows(rows: UnifiedSkillRow[], mode: GroupByMode): Sk
   entries.sort(([aKey, aList], [bKey, bList]) => {
     if (aKey === 'Ungrouped') return 1;
     if (bKey === 'Ungrouped') return -1;
+    if (mode === 'plugin') {
+      if (aKey === 'Independent Skills') return 1;
+      if (bKey === 'Independent Skills') return -1;
+      if (aKey === 'antigravity-builtin') return 1;
+      if (bKey === 'antigravity-builtin') return -1;
+      return bList.length - aList.length || aKey.localeCompare(bKey);
+    }
     if (mode === 'risk') {
       const order: Record<string, number> = {
         critical: 0,
@@ -705,25 +665,27 @@ export function groupUnifiedRows(rows: UnifiedSkillRow[], mode: GroupByMode): Sk
     }
     if (mode === 'origin') {
       const order: Record<string, number> = {
-        Conflict: 0,
-        'Conflict + Plugin': 1,
-        'In Vault + Local': 2,
-        'In Vault + Plugin': 3,
-        'In Vault': 4,
-        'Local + Plugin': 5,
-        Local: 6,
-        Plugin: 7,
-        'Built-in': 8,
+        'Independent + Plugin': 0,
+        Independent: 1,
+        Plugin: 2,
+        'Built-in': 3,
       };
       return (order[aKey] ?? 9) - (order[bKey] ?? 9);
     }
     return bList.length - aList.length || aKey.localeCompare(bKey);
   });
 
-  return entries.map(([label, list], idx) => ({
-    key: label,
-    label,
-    colorHex: colorForBucket(mode, label, list, idx),
-    rows: list,
-  }));
+  return entries.map(([label, list], idx) => {
+    const bundle =
+      mode === 'plugin'
+        ? list.flatMap((r) => r.pluginBundles).find((b) => b.plugin_name === label)
+        : undefined;
+    return {
+      key: label,
+      label,
+      colorHex: colorForBucket(mode, label, list, idx),
+      pluginBundle: bundle,
+      rows: list,
+    };
+  });
 }

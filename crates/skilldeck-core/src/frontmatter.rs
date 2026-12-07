@@ -101,6 +101,23 @@ impl SkillFrontmatter {
         }
         None
     }
+
+    /// Extracts declared version from `metadata.version` or top-level `version` field.
+    pub fn version_hint(&self) -> Option<String> {
+        if let Some(v) = self.metadata.get("version") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        if let Some(v) = self.extra.get("version").and_then(|val| val.as_str()) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        None
+    }
 }
 
 /// Result of parsing a `SKILL.md` file after BOM removal and CRLF normalization.

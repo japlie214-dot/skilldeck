@@ -6,17 +6,21 @@ import {
   Grid2x2,
   Monitor,
   Moon,
+  Plus,
   RefreshCw,
   ShieldAlert,
+  ShieldCheck,
   Sun,
+  Trash2,
+  X,
 } from 'lucide-react';
 import { formatElapsedSince } from '../api/cache';
-import type { HealthResponse, ProjectSummary } from '../api/types';
+import type { HealthResponse, ProjectSummary, ToolVersionRecord } from '../api/types';
 
 export type WorkbenchSectionId =
-  | 'section-matrix'
-  | 'section-quarantine'
-  | 'section-workspaces';
+  | 'section-inventory'
+  | 'section-security'
+  | 'section-quarantine';
 
 type ColorSchemeMode = 'dark' | 'light' | 'dark light';
 
@@ -43,54 +47,62 @@ function applyScheme(mode: ColorSchemeMode) {
 export const AppShell: React.FC<{
   health: HealthResponse | null;
   totalSkillsCount: number;
+  securityIssueCount: number;
+  toolVersions: ToolVersionRecord[];
   projects: ProjectSummary[];
   scope: 'global' | 'project';
   selectedProjectId: string | null;
   onScopeChange: (scope: 'global' | 'project', projectId: string | null) => void;
-  pendingCount: number;
-  conflictCount: number;
+  onAddProject: (path: string) => Promise<void>;
+  onDeleteProject: (id: string) => Promise<void>;
   cachedAt: string | null;
   fromCache: boolean;
   backgroundRefreshing: boolean;
   busyAction: string | null;
   onRefresh: () => void;
-  onCheckUpdates: () => void;
-  onSyncPending: () => void;
   statusMessage: string | null;
   children: React.ReactNode;
 }> = ({
   health,
   totalSkillsCount,
+  securityIssueCount,
+  toolVersions,
   projects,
   scope,
   selectedProjectId,
   onScopeChange,
-  pendingCount,
-  conflictCount,
+  onAddProject,
+  onDeleteProject,
   cachedAt,
   fromCache,
   backgroundRefreshing,
   busyAction,
   onRefresh,
-  onCheckUpdates,
-  onSyncPending,
   statusMessage,
   children,
 }) => {
   const [scheme, setScheme] = useState<ColorSchemeMode>(getStoredScheme);
   const [copiedHome, setCopiedHome] = useState(false);
-  const [activeSection, setActiveSection] = useState<WorkbenchSectionId>('section-matrix');
+  const [activeSection, setActiveSection] = useState<WorkbenchSectionId>('section-inventory');
   const [nowTick, setNowTick] = useState(() => Date.now());
   const [justUpdated, setJustUpdated] = useState(false);
+  const [showProjMgr, setShowProjMgr] = useState(false);
+  const [projPathInput, setProjPathInput] = useState('');
+  const [addingProj, setAddingProj] = useState(false);
+  const [vaultNoticeDismissed, setVaultNoticeDismissed] = useState(() => {
+    try {
+      return localStorage.getItem('skilldeck-v06-vault-notice-dismissed') === '1';
+    } catch {
+      return false;
+    }
+  });
+
   const prevCachedAtRef = useRef<string | null>(cachedAt);
-  const mainRef = useRef<HTMLElement | null>(null);
-  const navRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     applyScheme(scheme);
   }, [scheme]);
 
-  // Flash crisp "Updated just now" pill briefly when background refresh delivers new snapshot
   useEffect(() => {
     if (cachedAt && prevCachedAtRef.current && cachedAt !== prevCachedAtRef.current) {
       setJustUpdated(true);
@@ -106,39 +118,18 @@ export const AppShell: React.FC<{
     return () => window.clearInterval(id);
   }, []);
 
-  // Scrollspy with native scroll-target-group + IntersectionObserver fallback
+  // Scrollspy over document scroll (never an overflow-hidden root trap)
   useEffect(() => {
-    const mainEl = mainRef.current;
-    const navEl = navRef.current;
-    if (!mainEl || !navEl) return;
-
-    const supportsNativeScrollTarget =
-      typeof CSS !== 'undefined' &&
-      typeof CSS.supports === 'function' &&
-      CSS.supports('scroll-target-group', 'auto');
-
-    if (supportsNativeScrollTarget) {
-      const syncAria = () => {
-        const current = navEl.querySelector<HTMLAnchorElement>('a:target-current');
-        if (!current) return;
-        const href = current.getAttribute('href')?.replace(/^#/, '') as
-          | WorkbenchSectionId
-          | undefined;
-        if (href) setActiveSection(href);
-      };
-      syncAria();
-      mainEl.addEventListener('scrollend', syncAria);
-      return () => mainEl.removeEventListener('scrollend', syncAria);
-    }
-
     const sectionIds: WorkbenchSectionId[] = [
-      'section-matrix',
+      'section-inventory',
+      'section-security',
       'section-quarantine',
-      'section-workspaces',
     ];
     const sections = sectionIds
       .map((id) => document.getElementById(id))
       .filter((el): el is HTMLElement => el !== null);
+
+    if (sections.length === 0) return;
 
     const observer = new IntersectionObserver(
       (entries) => {
@@ -148,7 +139,7 @@ export const AppShell: React.FC<{
           }
         }
       },
-      { root: mainEl, rootMargin: '-15% 0px -70% 0px', threshold: 0 },
+      { rootMargin: '-20% 0px -68% 0px', threshold: 0 },
     );
     sections.forEach((sec) => observer.observe(sec));
     return () => observer.disconnect();
@@ -172,7 +163,29 @@ export const AppShell: React.FC<{
     const el = document.getElementById(id);
     if (el) {
       el.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      el.focus({ preventScroll: true });
+      window.history.replaceState({}, '', `#${id}`);
+    }
+  };
+
+  const dismissVaultNotice = () => {
+    setVaultNoticeDismissed(true);
+    try {
+      localStorage.setItem('skilldeck-v06-vault-notice-dismissed', '1');
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleProjSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = projPathInput.trim();
+    if (!trimmed) return;
+    setAddingProj(true);
+    try {
+      await onAddProject(trimmed);
+      setProjPathInput('');
+    } finally {
+      setAddingProj(false);
     }
   };
 
@@ -180,21 +193,23 @@ export const AppShell: React.FC<{
     const active = activeSection === id;
     return `w-full flex items-center justify-between gap-2 px-3 h-8 rounded-[6px] text-[13px] no-underline transition-colors duration-150 border ${
       active
-        ? 'target-current bg-[var(--bg-raised)] text-[var(--text-primary)] font-medium border-[var(--border-hairline)]'
+        ? 'bg-[var(--bg-raised)] text-[var(--text-primary)] font-medium border-[var(--border-hairline)]'
         : 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] border-transparent'
     }`;
   };
 
   const cacheAgeLabel = formatElapsedSince(cachedAt, nowTick);
+  const installedToolsCount = toolVersions.filter((t) => Boolean(t.installed_version)).length;
+  const hasUpdatesAvailable = toolVersions.some((t) => t.status === 'update_available');
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+    <div className="flex min-h-dvh w-full bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       <a href="#main-content" className="visually-hidden">
         Skip to content
       </a>
 
-      {/* Left Rail */}
-      <aside className="w-[210px] shrink-0 flex flex-col justify-between bg-[var(--bg-rail)] border-r border-[var(--border-hairline)] p-3">
+      {/* Sticky Left Rail */}
+      <aside className="w-[210px] shrink-0 sticky top-0 h-dvh flex flex-col justify-between bg-[var(--bg-rail)] border-r border-[var(--border-hairline)] p-3">
         <div className="flex flex-col gap-5">
           <div className="flex items-center justify-between px-2 pt-1">
             <div className="flex items-center gap-2">
@@ -207,28 +222,43 @@ export const AppShell: React.FC<{
               </span>
             </div>
             <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
-              v{health?.version ?? '0.5.2'}
+              v{health?.version ?? '0.6.0'}
             </span>
           </div>
 
-          <nav
-            ref={navRef}
-            aria-label="Workbench sections"
-            className="workbench-scroll-nav flex flex-col gap-1"
-          >
+          <nav aria-label="Workbench sections" className="flex flex-col gap-1">
             <a
-              href="#section-matrix"
-              aria-current={activeSection === 'section-matrix' ? 'true' : 'false'}
-              onClick={(e) => jumpToSection(e, 'section-matrix')}
-              className={navLinkClass('section-matrix')}
+              href="#section-inventory"
+              aria-current={activeSection === 'section-inventory' ? 'true' : 'false'}
+              onClick={(e) => jumpToSection(e, 'section-inventory')}
+              className={navLinkClass('section-inventory')}
             >
               <span className="flex items-center gap-2.5">
                 <Grid2x2 size={16} strokeWidth={1.5} className="text-[var(--text-muted)]" aria-hidden="true" />
-                <span>All skills</span>
+                <span>Inventory</span>
               </span>
               <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
                 {totalSkillsCount}
               </span>
+            </a>
+
+            <a
+              href="#section-security"
+              aria-current={activeSection === 'section-security' ? 'true' : 'false'}
+              onClick={(e) => jumpToSection(e, 'section-security')}
+              className={navLinkClass('section-security')}
+            >
+              <span className="flex items-center gap-2.5">
+                <ShieldCheck size={16} strokeWidth={1.5} className="text-[var(--text-muted)]" aria-hidden="true" />
+                <span>Security</span>
+              </span>
+              {securityIssueCount > 0 ? (
+                <span className="font-mono text-[11px] px-1.5 py-0.5 rounded-[4px] bg-[var(--bg-subtle)] text-[var(--status-warn)] tabular-nums">
+                  {securityIssueCount}
+                </span>
+              ) : (
+                <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">0</span>
+              )}
             </a>
 
             <a
@@ -248,21 +278,6 @@ export const AppShell: React.FC<{
               ) : (
                 <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">0</span>
               )}
-            </a>
-
-            <a
-              href="#section-workspaces"
-              aria-current={activeSection === 'section-workspaces' ? 'true' : 'false'}
-              onClick={(e) => jumpToSection(e, 'section-workspaces')}
-              className={navLinkClass('section-workspaces')}
-            >
-              <span className="flex items-center gap-2.5">
-                <FolderGit2 size={16} strokeWidth={1.5} className="text-[var(--text-muted)]" aria-hidden="true" />
-                <span>Workspaces</span>
-              </span>
-              <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
-                {projects.length}
-              </span>
             </a>
           </nav>
         </div>
@@ -304,8 +319,8 @@ export const AppShell: React.FC<{
       </aside>
 
       {/* Main Column */}
-      <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
-        <header className="relative h-12 shrink-0 flex items-center justify-between gap-4 px-5 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)]">
+      <div className="flex-1 flex flex-col min-w-0">
+        <header className="sticky top-0 z-20 relative h-12 shrink-0 flex items-center justify-between gap-4 px-5 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)]">
           <div className="flex items-center gap-3 min-w-0">
             <label htmlFor="scope-select" className="text-[12px] text-[var(--text-muted)]">
               Scope
@@ -323,13 +338,24 @@ export const AppShell: React.FC<{
               }}
               className="h-8 px-2.5 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[13px] text-[var(--text-primary)]"
             >
-              <option value="__global__">Global vault targets</option>
+              <option value="__global__">Global harnesses</option>
               {projects.map((p) => (
                 <option key={p.id} value={p.id}>
                   Project: {p.name}
                 </option>
               ))}
             </select>
+
+            <button
+              type="button"
+              onClick={() => setShowProjMgr((v) => !v)}
+              aria-expanded={showProjMgr}
+              title="Register or remove local project directories for discovery"
+              className="inline-flex items-center gap-1 h-8 px-2.5 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[12px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+            >
+              <FolderGit2 size={13} strokeWidth={1.5} aria-hidden="true" />
+              <span>Projects ({projects.length})</span>
+            </button>
 
             <span
               role="status"
@@ -373,6 +399,22 @@ export const AppShell: React.FC<{
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            <a
+              href="#section-security"
+              onClick={(e) => jumpToSection(e, 'section-security')}
+              className={`inline-flex items-center gap-1.5 h-8 px-2.5 rounded-[6px] border text-[12px] no-underline ${
+                hasUpdatesAvailable
+                  ? 'border-[var(--status-warn)] text-[var(--status-warn)] bg-[var(--bg-subtle)]'
+                  : 'border-[var(--border-hairline)] text-[var(--text-secondary)] bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              <span className="font-mono text-[11px]">
+                {hasUpdatesAvailable
+                  ? 'Scanners: Updates available'
+                  : `Scanners: ${installedToolsCount}/3`}
+              </span>
+            </a>
+
             <button
               type="button"
               onClick={onRefresh}
@@ -389,34 +431,8 @@ export const AppShell: React.FC<{
               <span>Refresh</span>
               <kbd className="keycap">r</kbd>
             </button>
-
-            <button
-              type="button"
-              onClick={onCheckUpdates}
-              disabled={busyAction !== null}
-              className="inline-flex items-center gap-1.5 h-8 px-3 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[13px] text-[var(--text-primary)] hover:bg-[var(--bg-raised)] disabled:opacity-50 transition-colors duration-150"
-            >
-              <span>Check updates</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={onSyncPending}
-              disabled={busyAction !== null || (pendingCount === 0 && conflictCount === 0)}
-              className="inline-flex items-center gap-2 h-8 px-3.5 rounded-[6px] bg-[var(--accent-primary)] text-[var(--accent-primary-text)] text-[13px] font-medium disabled:opacity-40 transition-opacity duration-150"
-            >
-              <span>
-                {conflictCount > 0 && pendingCount === 0
-                  ? `${conflictCount} conflict`
-                  : `Sync pending (${pendingCount})`}
-              </span>
-              {conflictCount > 0 && pendingCount > 0 && (
-                <span className="font-mono text-[11px] opacity-80">· {conflictCount} blocked</span>
-              )}
-            </button>
           </div>
 
-          {/* Animated progress sweep while background check runs */}
           {backgroundRefreshing && (
             <div className="bg-sync-track" aria-hidden="true">
               <div className="bg-sync-bar" />
@@ -424,13 +440,82 @@ export const AppShell: React.FC<{
           )}
         </header>
 
-        <main
-          id="main-content"
-          ref={mainRef}
-          tabIndex={0}
-          aria-label="Unified Skilldeck workbench"
-          className="flex-1 overflow-auto p-5 scroll-smooth"
-        >
+        {/* Compact inline Project Scope Registry Bar */}
+        {showProjMgr && (
+          <div className="px-5 py-3 border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] flex flex-col gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[12px] font-medium text-[var(--text-primary)]">
+                Registered Project Directories (read-only discovery)
+              </span>
+              <form onSubmit={handleProjSubmit} className="flex items-center gap-2">
+                <input
+                  type="text"
+                  value={projPathInput}
+                  onChange={(e) => setProjPathInput(e.target.value)}
+                  placeholder="C:\Projects\my-repo"
+                  className="h-7 w-72 px-2.5 rounded-[5px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] font-mono text-[12px]"
+                />
+                <button
+                  type="submit"
+                  disabled={addingProj || !projPathInput.trim()}
+                  className="inline-flex items-center gap-1 h-7 px-2.5 rounded-[5px] bg-[var(--accent-primary)] text-[var(--accent-primary-text)] text-[12px] font-medium disabled:opacity-40"
+                >
+                  <Plus size={13} strokeWidth={1.5} aria-hidden="true" />
+                  <span>Add project</span>
+                </button>
+              </form>
+            </div>
+            {projects.length > 0 && (
+              <div className="flex flex-wrap gap-2">
+                {projects.map((p) => (
+                  <span
+                    key={p.id}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[5px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[12px] font-mono"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => onScopeChange('project', p.id)}
+                      className="hover:underline text-left"
+                    >
+                      {p.name}
+                    </button>
+                    <span className="text-[10px] text-[var(--text-muted)] max-w-[200px] truncate">
+                      {p.display_path}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => onDeleteProject(p.id)}
+                      aria-label={`Remove ${p.name}`}
+                      className="text-[var(--text-muted)] hover:text-[var(--status-danger)]"
+                    >
+                      <Trash2 size={12} strokeWidth={1.5} aria-hidden="true" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* One-time non-destructive legacy Vault store notice (§1.1) */}
+        {health?.legacy_vault_present && !vaultNoticeDismissed && (
+          <div className="mx-5 mt-4 px-3.5 py-2.5 rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] flex items-center justify-between gap-3 text-[12px] text-[var(--text-secondary)]">
+            <span>
+              <strong className="text-[var(--text-primary)]">Skilldeck v0.6.0 read-only mode:</strong>{' '}
+              Your existing <code className="font-mono">~/.skilldeck/store/</code> folder was left untouched on disk and is no longer mutated or synced.
+            </span>
+            <button
+              type="button"
+              onClick={dismissVaultNotice}
+              aria-label="Dismiss legacy vault notice"
+              className="p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)] shrink-0"
+            >
+              <X size={14} strokeWidth={1.5} aria-hidden="true" />
+            </button>
+          </div>
+        )}
+
+        <main id="main-content" tabIndex={-1} className="flex-1 p-5">
           {children}
         </main>
       </div>

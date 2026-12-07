@@ -1,5 +1,5 @@
 import React from 'react';
-import type { DriftState, LintStatus, RiskGrade } from '../api/types';
+import type { LintStatus, RiskGrade, SecurityVerdict } from '../api/types';
 
 type Tone = 'synced' | 'warn' | 'modified' | 'danger' | 'neutral';
 
@@ -19,17 +19,13 @@ const TONE_TEXT: Record<Tone, string> = {
   neutral: 'text-[var(--text-muted)]',
 };
 
-export function driftTone(state: DriftState): Tone {
-  switch (state) {
-    case 'synced':
+export function verdictTone(verdict: SecurityVerdict): Tone {
+  switch (verdict) {
+    case 'APPROVE':
       return 'synced';
-    case 'pending':
-    case 'vault_ahead':
-    case 'missing':
+    case 'CAUTION':
       return 'warn';
-    case 'target_modified':
-      return 'modified';
-    case 'conflict':
+    case 'REJECT':
       return 'danger';
   }
 }

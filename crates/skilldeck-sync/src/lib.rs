@@ -1,39 +1,49 @@
-pub mod adopt;
-pub mod codex;
 pub mod diff;
-pub mod drift;
 pub mod fs_ops;
-pub mod git_exclude;
 pub mod hash;
 pub mod ingest;
+pub mod inventory;
+pub mod llm_review;
+pub mod pipeline;
 pub mod plugins;
+pub mod tools;
 
-pub use adopt::{
-    AdoptApplyResult, AdoptConflictGroup, AdoptReadyGroup, AdoptScanResult, AdoptSelection,
-    DiscoveredInstance, apply_adopt, scan_adoptable,
-};
-pub use codex::{apply_codex_config_toggle, upsert_codex_skill_toggle};
 pub use diff::{DiffLine, DirectoryDiff, FileDiff, diff_skill_dirs};
-pub use drift::{
-    ReconcileSummary, ResolveAction, SyncBlockedItem, SyncSummary, compute_drift_state,
-    reconcile_all, refresh_project_git_exclude, resolve_drift, resolve_target_skill_dir,
-    sync_all, sync_single_projection,
-};
 pub use fs_ops::{
     backup_directory, copy_skill_dir, materialize_copy, materialize_symlink,
     remove_materialized_path, retry_fs_op, sweep_stale_staging_dirs,
 };
-pub use git_exclude::{resolve_git_common_dir, sync_managed_git_exclude};
 pub use hash::{
     ROOT_SKILL_ALLOWLIST_DIRS, ROOT_SKILL_ALLOWLIST_FILES, collect_regular_files_sorted,
     compute_skill_hash, is_root_allowlisted,
 };
 pub use ingest::{
-    BaselineAcceptance, DiscoveredSkillCandidate, IngestOutcome, IngestRequest, ParsedSource,
-    QuarantineDetail, approve_quarantine_item, check_updates_into_quarantine, extract_archive_safe,
-    get_quarantine_detail, ingest_into_quarantine, parse_source_spec, reject_quarantine_item,
+    DiscoveredSkillCandidate, IngestOutcome, IngestRequest, ParsedSource, QuarantineDetail,
+    extract_archive_safe, get_quarantine_detail, ingest_into_quarantine,
+    ingest_markdown_into_quarantine, parse_source_spec, purge_expired_quarantine,
+    reject_quarantine_item,
+};
+pub use inventory::{
+    IndependentDiscoveryResult, IndependentSkillEntry, file_modified_iso, scan_independent_skills,
+};
+pub use llm_review::{
+    ApiProviderOption, CliHarnessStatus, LlmVerdictReport, SanitizedCliSpec,
+    build_bounded_review_prompt, build_cli_invocation_spec, detect_api_providers,
+    detect_cli_harnesses, isolation_badge_for_harness, parse_llm_verdict_json,
+    run_stage2_llm_review,
+};
+pub use pipeline::{
+    EngineRunStatus, Stage1ScanOutcome, TargetShape, detect_target_shape, run_stage1_scan,
+    score_findings,
 };
 pub use plugins::{
-    PluginDiscoveryResult, PluginRoots, PluginSkillEntry, scan_plugin_skills,
-    scan_plugin_skills_with_roots,
+    PluginBundleEntry, PluginComponentCounts, PluginDiscoveryResult, PluginRoots, PluginSkillEntry,
+    scan_plugin_skills, scan_plugin_skills_with_roots,
+};
+pub use tools::{
+    TOOL_IDS, ToolRuntimeInfo, ToolsOverview, build_tools_overview, check_tool_versions,
+    compute_sha256_hex, is_check_timestamp_stale, is_wdac_policy_block, opengrep_binary_path,
+    opengrep_hooks_rules_path, opengrep_rules_dir, parse_checksum_for_asset,
+    skillspector_binary_path, trivy_binary_path, update_tools, uv_binary_path,
+    verify_sha256_bytes,
 };

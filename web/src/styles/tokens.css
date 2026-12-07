@@ -51,10 +51,15 @@
   box-sizing: border-box;
 }
 
+html {
+  scroll-padding-top: 64px;
+  scroll-behavior: smooth;
+}
+
 html,
 body,
 #root {
-  height: 100%;
+  min-height: 100%;
   margin: 0;
   background-color: var(--bg-canvas);
   color: var(--text-primary);
@@ -145,18 +150,6 @@ dialog::backdrop {
 .workbench-tip {
   inset: auto;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
-}
-
-/* Single-page Scrollspy Navigation per Modern Web Guidance */
-.workbench-scroll-nav {
-  scroll-target-group: auto;
-}
-
-.workbench-scroll-nav a:is(:target-current, .target-current) {
-  background-color: var(--bg-raised);
-  color: var(--text-primary);
-  font-weight: 500;
-  border-color: var(--border-hairline);
 }
 
 /* Light-dismiss wide inspector dialog */
@@ -267,34 +260,14 @@ dialog.inspector-dialog:modal {
   }
 }
 
-/* Click-anchored skill action popover menu (Modern Web Guidance) */
-.skill-menu-anchor {
-  position: fixed;
-  inline-size: 0;
-  block-size: 0;
-  pointer-events: none;
-}
-
+/* Click-anchored skill action popover menu (viewport-clamped top layer) */
 .skill-action-popover {
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.34);
+  position: fixed;
+  inset: auto;
   margin: 0;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.34);
   max-height: min(76vh, 520px);
   overflow-y: auto;
-}
-
-@supports (position-area: block-start) {
-  .skill-action-popover {
-    inset: auto;
-    position-area: block-start span-inline-end;
-    position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
-  }
-}
-
-@supports not (position-area: block-start) {
-  .skill-action-popover {
-    position: fixed;
-    inset: auto;
-  }
 }
 
 .skill-menu-item {

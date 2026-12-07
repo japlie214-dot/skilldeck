@@ -1,6 +1,5 @@
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -8,18 +7,16 @@ use tar::Archive;
 use zip::ZipArchive;
 
 use skilldeck_core::{
-    AdaptersRegistry, GlobalConfig, ProjectionRecord, QuarantineItemRecord, Result,
-    ScanBaselineRecord, SkillError, SkillRecord, SkillSlug, VaultDb, VaultLayout, new_uuid_v7,
-    now_rfc3339, parse_skill_md, validate_single_segment_id, validate_skill_rel_path,
+    AdaptersRegistry, GlobalConfig, QuarantineEntryRecord, QuarantineItemRecord, Result,
+    SkillError, SkillSlug, VaultDb, VaultLayout, new_uuid_v7, now_plus_days_rfc3339, now_rfc3339,
+    parse_skill_md, validate_single_segment_id, validate_skill_rel_path,
 };
 use skilldeck_lint::{
-    LintIssue, RuleEngine, ScanReport, SecurityFinding, Severity, lint_single_skill,
-    lint_status_from_issues, scan_skill_dir,
+    LintIssue, RuleEngine, ScanReport, SecurityFinding, lint_single_skill, scan_skill_dir,
 };
 
-use crate::diff::{DirectoryDiff, diff_skill_dirs};
-use crate::drift::sync_single_projection;
-use crate::fs_ops::{backup_directory, copy_skill_dir, materialize_copy, remove_materialized_path};
+use crate::diff::DirectoryDiff;
+use crate::fs_ops::{copy_skill_dir, remove_materialized_path};
 use crate::hash::{collect_regular_files_sorted, compute_skill_hash};
 
 const MAX_SINGLE_FILE_BYTES: u64 = 25 * 1024 * 1024; // 25 MiB
@@ -197,11 +194,13 @@ pub fn ingest_into_quarantine(
             } => {
                 let r = req.ref_name.clone().or(ref_name);
                 let commit = hardened_git_clone(&url, r.as_deref(), &raw_dir)?;
+                enforce_dir_byte_cap(&raw_dir, config.ingest.max_bytes, &quarantine_root)?;
                 ("github".to_string(), locator, Some(url), r, Some(commit), subpath)
             }
             ParsedSource::Git { url, ref_name } => {
                 let r = req.ref_name.clone().or(ref_name);
                 let commit = hardened_git_clone(&url, r.as_deref(), &raw_dir)?;
+                enforce_dir_byte_cap(&raw_dir, config.ingest.max_bytes, &quarantine_root)?;
                 ("git".to_string(), url.clone(), Some(url), r, Some(commit), None)
             }
             ParsedSource::Archive { path } => {
@@ -387,7 +386,27 @@ fn stage_and_scan_item(
     };
     db.insert_quarantine_item(&record)?;
 
-    build_quarantine_detail(db, layout, config, registry, record, Some(scan_report), Some(lint_issues))
+    let total_size_bytes: i64 = collect_regular_files_sorted(staged_dir)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|(_, abs)| std::fs::metadata(abs).ok().map(|m| m.len() as i64))
+        .sum();
+    let entry_kind = match source_type {
+        "github" | "git" => "git",
+        _ => "local_copy",
+    };
+    db.upsert_quarantine_entry(&QuarantineEntryRecord {
+        id: record.id.clone(),
+        input_kind: entry_kind.to_string(),
+        source_label: record.source_locator.clone(),
+        local_path: layout.quarantine_item_dir(item_id).to_string_lossy().to_string(),
+        size_bytes: total_size_bytes,
+        latest_scan_run_id: None,
+        created_at: record.created_at.clone(),
+        expires_at: now_plus_days_rfc3339(30),
+    })?;
+
+    build_quarantine_detail(layout, config, registry, record, Some(scan_report), Some(lint_issues))
 }
 
 pub fn get_quarantine_detail(
@@ -401,11 +420,10 @@ pub fn get_quarantine_detail(
     let record = db
         .get_quarantine_item(id)?
         .ok_or_else(|| SkillError::NotFound(format!("quarantine item '{}'", id)))?;
-    build_quarantine_detail(db, layout, config, registry, record, None, None)
+    build_quarantine_detail(layout, config, registry, record, None, None)
 }
 
 fn build_quarantine_detail(
-    db: &VaultDb,
     layout: &VaultLayout,
     config: &GlobalConfig,
     registry: &AdaptersRegistry,
@@ -435,272 +453,125 @@ fn build_quarantine_detail(
         Vec::new()
     };
 
-    let (update_diff, token_delta, new_findings) = if let Some(rep_slug) = &record.replaces_slug {
-        let vault_dir = layout.skill_dir(rep_slug);
-        if vault_dir.exists() && staged_dir.exists() {
-            let diff = diff_skill_dirs(&vault_dir, &staged_dir, "vault", "quarantine")?;
-            let old_skill = db.get_skill(rep_slug)?;
-            let new_tokens = std::fs::read_to_string(staged_dir.join("SKILL.md"))
-                .ok()
-                .and_then(|s| parse_skill_md(&s).ok())
-                .map(|p| p.body_tokens_est)
-                .unwrap_or(0);
-            let delta = old_skill.map(|old| new_tokens as isize - old.body_tokens_est as isize);
-
-            let engine = RuleEngine::load_with_user_dir(Some(&layout.rules_dir()))?;
-            let baselines = db.list_baselines_for_skill(rep_slug)?;
-            let old_scan = scan_skill_dir(&vault_dir, &engine, &baselines)?;
-            let old_fps: BTreeSet<&str> = old_scan
-                .findings
-                .iter()
-                .map(|f| f.fingerprint.as_str())
-                .collect();
-            let added_findings: Vec<SecurityFinding> = scan_report
-                .findings
-                .iter()
-                .filter(|f| !f.suppressed && !old_fps.contains(f.fingerprint.as_str()))
-                .cloned()
-                .collect();
-
-            (Some(diff), delta, added_findings)
-        } else {
-            (None, None, Vec::new())
-        }
-    } else {
-        (None, None, Vec::new())
-    };
-
     Ok(QuarantineDetail {
         item: record,
         scan_report,
         lint_issues,
         files,
-        update_diff,
-        token_delta,
-        new_findings,
+        update_diff: None,
+        token_delta: None,
+        new_findings: Vec::new(),
     })
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct BaselineAcceptance {
-    pub rule_id: String,
-    pub fingerprint: String,
-    #[serde(default)]
-    pub reason: String,
-}
-
-/// Approves a quarantined skill into `~/.skilldeck/store/<slug>/`, writes baselines,
-/// creates requested global projections, and cleans the quarantine directory.
-#[allow(clippy::too_many_arguments)]
-pub fn approve_quarantine_item(
+/// Stages a standalone Markdown skill file (max 5 MiB) into `~/.skilldeck/quarantine/<uuid>/staged/`
+/// with a 30-day TTL and static preflight scan (`v0.6.0` §5.1).
+pub fn ingest_markdown_into_quarantine(
     db: &VaultDb,
     layout: &VaultLayout,
     config: &GlobalConfig,
     registry: &AdaptersRegistry,
-    id: &str,
-    target_ids: &[String],
-    accept_baselines: &[BaselineAcceptance],
-    override_slug: Option<&str>,
-    confirm_high_risk: bool,
-) -> Result<SkillRecord> {
-    validate_single_segment_id(id)?;
-    let record = db
-        .get_quarantine_item(id)?
-        .ok_or_else(|| SkillError::NotFound(format!("quarantine item '{}'", id)))?;
-
-    let final_slug = override_slug.unwrap_or(&record.proposed_slug);
-    let validated_slug = SkillSlug::parse_strict(final_slug)?;
-    let staged_dir = layout.quarantine_item_dir(id).join("staged");
-    if !staged_dir.is_dir() {
-        return Err(SkillError::NotFound(format!(
-            "staged directory for quarantine '{}' missing",
-            id
-        )));
+    filename: &str,
+    content: &str,
+) -> Result<QuarantineDetail> {
+    const MAX_MD_BYTES: usize = 5 * 1024 * 1024;
+    if content.len() > MAX_MD_BYTES {
+        return Err(SkillError::InvalidArgs(
+            "standalone markdown file exceeds 5 MiB cap".into(),
+        ));
     }
-
-    // Re-evaluate baselines + scan report
-    let now = now_rfc3339();
-    let existing_skill = db.get_skill(validated_slug.as_str())?;
-
-    // Check risk grade before persisting baselines if high/critical and not confirmed
-    let mut all_baselines = db.list_baselines_for_skill(validated_slug.as_str())?;
-    for acc in accept_baselines {
-        all_baselines.push(ScanBaselineRecord {
-            id: new_uuid_v7(),
-            skill_slug: validated_slug.to_string(),
-            rule_id: acc.rule_id.clone(),
-            fingerprint: acc.fingerprint.clone(),
-            reason: acc.reason.clone(),
-            accepted_at: now.clone(),
-        });
-    }
+    layout.ensure_dirs()?;
+    let item_id = new_uuid_v7();
+    let item_root = layout.quarantine_item_dir(&item_id);
+    let staged_dir = item_root.join("staged");
+    std::fs::create_dir_all(&staged_dir)?;
+    let safe_label = filename
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>();
+    let label = if safe_label.is_empty() {
+        "skill.md".to_string()
+    } else {
+        safe_label
+    };
+    std::fs::write(staged_dir.join("SKILL.md"), content)?;
 
     let engine = RuleEngine::load_with_user_dir(Some(&layout.rules_dir()))?;
-    let report = scan_skill_dir(&staged_dir, &engine, &all_baselines)?;
-    if (report.risk_grade == Severity::High || report.risk_grade == Severity::Critical)
-        && !confirm_high_risk
-    {
-        return Err(SkillError::BlockedByPolicy(format!(
-            "quarantine '{}' has unsuppressed {} findings; explicit confirmation required",
-            id,
-            report.risk_grade.as_str()
-        )));
-    }
+    let parsed = parse_skill_md(content);
+    let proposed_slug = parsed
+        .as_ref()
+        .ok()
+        .and_then(|p| SkillSlug::parse_lenient(&p.frontmatter.name, Some(&label)).ok())
+        .map(|(s, _)| s.to_string())
+        .unwrap_or_else(|| "markdown-skill".to_string());
 
-    let vault_dir = layout.skill_dir(validated_slug.as_str());
-    if vault_dir.exists() {
-        backup_directory(
-            &vault_dir,
-            &layout.backups_dir(),
-            validated_slug.as_str(),
-            config.sync.max_backups,
-        )?;
-    }
+    let baselines = db.list_baselines_for_skill(&proposed_slug)?;
+    let scan_report = scan_skill_dir(&staged_dir, &engine, &baselines)?;
+    let resolved = registry.resolve_all();
+    let lint_issues = lint_single_skill(&proposed_slug, &staged_dir, &[], &resolved, config);
+    let staged_hash = compute_skill_hash(&staged_dir)?;
+    let now = now_rfc3339();
 
-    materialize_copy(&staged_dir, &vault_dir, &record.staged_hash)?;
-
-    let raw_md = std::fs::read_to_string(vault_dir.join("SKILL.md"))?;
-    let parsed = parse_skill_md(&raw_md)?;
-    let resolved_targets = registry.resolve_all();
-    let lint_issues = lint_single_skill(
-        validated_slug.as_str(),
-        &vault_dir,
-        target_ids,
-        &resolved_targets,
-        config,
-    );
-
-    let skill_rec = SkillRecord {
-        slug: validated_slug.to_string(),
-        display_name: parsed.frontmatter.name.clone(),
-        description: parsed.frontmatter.description.clone(),
-        description_chars: parsed.description_chars,
-        body_tokens_est: parsed.body_tokens_est,
-        frontmatter_json: serde_json::to_string(&parsed.frontmatter)
+    let record = QuarantineItemRecord {
+        id: item_id.clone(),
+        proposed_slug,
+        source_type: "local".into(),
+        source_locator: label.clone(),
+        source_url: None,
+        source_ref: None,
+        source_commit: None,
+        source_skill_path: Some("SKILL.md".into()),
+        staged_hash,
+        scan_report_json: serde_json::to_string(&scan_report)
             .map_err(|e| SkillError::Serialization(e.to_string()))?,
-        has_scripts: vault_dir.join("scripts").is_dir(),
-        has_openai_yaml: vault_dir.join("agents/openai.yaml").is_file(),
-        source_type: record.source_type.clone(),
-        source_locator: Some(record.source_locator.clone()),
-        source_url: record.source_url.clone(),
-        source_ref: record.source_ref.clone(),
-        source_commit: record.source_commit.clone(),
-        source_skill_path: record.source_skill_path.clone(),
-        vault_hash: record.staged_hash.clone(),
-        lint_status: lint_status_from_issues(&lint_issues).to_string(),
-        risk_grade: report.risk_grade.as_str().to_string(),
-        created_at: existing_skill
-            .as_ref()
-            .map(|s| s.created_at.clone())
-            .unwrap_or_else(|| now.clone()),
-        updated_at: now.clone(),
+        risk_grade: scan_report.risk_grade.as_str().to_string(),
+        replaces_slug: None,
+        created_at: now.clone(),
     };
-    db.upsert_skill(&skill_rec)?;
+    db.insert_quarantine_item(&record)?;
+    db.upsert_quarantine_entry(&QuarantineEntryRecord {
+        id: item_id,
+        input_kind: "markdown".into(),
+        source_label: label,
+        local_path: item_root.to_string_lossy().to_string(),
+        size_bytes: content.len() as i64,
+        latest_scan_run_id: None,
+        created_at: now,
+        expires_at: now_plus_days_rfc3339(30),
+    })?;
 
-    for b in all_baselines {
-        db.upsert_baseline(&b)?;
-    }
-
-    for tid in target_ids {
-        if registry.resolve_by_id(tid).is_some() {
-            let mut proj = db
-                .find_projection(validated_slug.as_str(), tid, "global", None)?
-                .unwrap_or_else(|| ProjectionRecord {
-                    id: new_uuid_v7(),
-                    skill_slug: validated_slug.to_string(),
-                    target_id: tid.clone(),
-                    scope: "global".into(),
-                    project_id: None,
-                    enabled: true,
-                    sync_mode: config.default_sync_mode().to_string(),
-                    git_exclude: false,
-                    last_synced_hash: None,
-                    live_hash: None,
-                    drift_state: "pending".into(),
-                    last_synced_at: None,
-                });
-            proj.enabled = true;
-            db.upsert_projection(&proj)?;
-            sync_single_projection(db, layout, config, registry, &mut proj)?;
-        }
-    }
-
-    db.delete_quarantine_item(id)?;
-    let _ = remove_materialized_path(&layout.quarantine_item_dir(id));
-    db.log_activity(
-        "approve",
-        Some(validated_slug.as_str()),
-        None,
-        &format!(
-            "approved '{}' from {} (risk: {})",
-            validated_slug, record.source_locator, skill_rec.risk_grade
-        ),
-    )?;
-
-    Ok(skill_rec)
+    build_quarantine_detail(layout, config, registry, record, Some(scan_report), Some(lint_issues))
 }
 
 pub fn reject_quarantine_item(db: &VaultDb, layout: &VaultLayout, id: &str) -> Result<bool> {
     validate_single_segment_id(id)?;
-    let deleted = db.delete_quarantine_item(id)?;
-    if deleted {
-        let item_dir = layout.quarantine_item_dir(id);
-        if item_dir.exists() {
-            remove_materialized_path(&item_dir)?;
-        }
+    let deleted_legacy = db.delete_quarantine_item(id)?;
+    let deleted_entry = db.delete_quarantine_entry(id)?;
+    let item_dir = layout.quarantine_item_dir(id);
+    if item_dir.exists() {
+        remove_materialized_path(&item_dir)?;
     }
-    Ok(deleted)
+    Ok(deleted_legacy || deleted_entry)
 }
 
-/// Checks git-sourced skills for newer commits and stages updates into quarantine (without mutating store/).
-pub fn check_updates_into_quarantine(
-    db: &VaultDb,
-    layout: &VaultLayout,
-    config: &GlobalConfig,
-    registry: &AdaptersRegistry,
-    slug_filter: Option<&str>,
-) -> Result<Vec<QuarantineDetail>> {
-    let skills = match slug_filter {
-        Some(slug) => vec![
-            db.get_skill(slug)?
-                .ok_or_else(|| SkillError::NotFound(format!("skill '{}'", slug)))?,
-        ],
-        None => db.list_skills()?,
-    };
-
-    let mut staged_updates = Vec::new();
-    for skill in skills {
-        if skill.source_type != "github" && skill.source_type != "git" {
-            continue;
-        }
-        let Some(url) = skill.source_url.clone() else {
-            continue;
-        };
-        let req = IngestRequest {
-            source: url,
-            source_type: Some("git".into()),
-            ref_name: skill.source_ref.clone(),
-            skill_path: skill
-                .source_skill_path
-                .as_deref()
-                .and_then(|p| p.strip_suffix("/SKILL.md"))
-                .map(str::to_string),
-            replaces_slug: Some(skill.slug.clone()),
-            allow_multi: false,
-        };
-        if let Ok(IngestOutcome::Staged { mut items }) =
-            ingest_into_quarantine(db, layout, config, registry, &req)
-            && let Some(item) = items.pop()
-        {
-            if item.item.staged_hash == skill.vault_hash {
-                // Identical to vault: discard no-op quarantine entry
-                let _ = reject_quarantine_item(db, layout, &item.item.id);
-            } else {
-                staged_updates.push(item);
-            }
+/// Purges any Quarantine items whose 30-day TTL (`expires_at <= now`) has elapsed (`v0.6.0` §5.2).
+pub fn purge_expired_quarantine(db: &VaultDb, layout: &VaultLayout) -> Result<usize> {
+    let now = now_rfc3339();
+    let expired = db.list_expired_quarantine_entries(&now)?;
+    let mut count = 0;
+    for item in expired {
+        if reject_quarantine_item(db, layout, &item.id)? {
+            count += 1;
         }
     }
-    Ok(staged_updates)
+    Ok(count)
 }
 
 fn hardened_git_clone(url: &str, ref_name: Option<&str>, raw_dir: &Path) -> Result<String> {
@@ -776,6 +647,25 @@ fn hardened_git_clone(url: &str, ref_name: Option<&str>, raw_dir: &Path) -> Resu
     }
 
     Ok(sha)
+}
+
+fn enforce_dir_byte_cap(dir: &Path, max_bytes: u64, cleanup_root: &Path) -> Result<()> {
+    let mut total: u64 = 0;
+    if let Ok(files) = collect_regular_files_sorted(dir) {
+        for (_, abs) in files {
+            if let Ok(meta) = std::fs::metadata(abs) {
+                total = total.saturating_add(meta.len());
+                if total > max_bytes {
+                    let _ = remove_materialized_path(cleanup_root);
+                    return Err(SkillError::ZipSecurity(format!(
+                        "cloned repository exceeds {} byte post-clone cap",
+                        max_bytes
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn resolve_github_token() -> Option<String> {
@@ -1135,6 +1025,7 @@ mod tests {
         layout.ensure_dirs().unwrap();
         let db = VaultDb::open_in_memory().unwrap();
 
+        std::fs::create_dir_all(layout.store_dir()).unwrap();
         let sentinel = layout.store_dir().join("keep-me.txt");
         std::fs::write(&sentinel, "precious").unwrap();
 

@@ -75,17 +75,36 @@ impl VaultLayout {
         self.home.join("rules")
     }
 
+    pub fn tools_dir(&self) -> PathBuf {
+        self.home.join("tools")
+    }
+
+    pub fn runner_dir(&self) -> PathBuf {
+        self.quarantine_dir().join("_runner")
+    }
+
     pub fn backups_dir(&self) -> PathBuf {
         self.home.join("backups")
     }
 
-    /// Creates the required subdirectories inside the vault root.
+    /// Returns true when a legacy v0.5 Vault store exists on disk with at least one entry.
+    pub fn has_legacy_vault_store(&self) -> bool {
+        let store = self.store_dir();
+        if !store.is_dir() {
+            return false;
+        }
+        std::fs::read_dir(store)
+            .map(|mut it| it.next().is_some())
+            .unwrap_or(false)
+    }
+
+    /// Creates the required subdirectories inside the Skilldeck home root without mutating legacy store/.
     pub fn ensure_dirs(&self) -> Result<()> {
         std::fs::create_dir_all(&self.home)?;
-        std::fs::create_dir_all(self.store_dir())?;
         std::fs::create_dir_all(self.quarantine_dir())?;
+        std::fs::create_dir_all(self.runner_dir())?;
         std::fs::create_dir_all(self.rules_dir())?;
-        std::fs::create_dir_all(self.backups_dir())?;
+        std::fs::create_dir_all(self.tools_dir())?;
         Ok(())
     }
 }

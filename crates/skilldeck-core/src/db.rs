@@ -146,16 +146,110 @@ CREATE TABLE skill_groups (
 );
 "#;
 
+const MIGRATION_4_SQL: &str = r#"
+UPDATE projects SET active_profile_id = NULL;
+DROP TABLE IF EXISTS profile_skills;
+DROP TABLE IF EXISTS profiles;
+
+CREATE TABLE projects_v060 (
+    id              TEXT PRIMARY KEY,
+    name            TEXT NOT NULL,
+    display_path    TEXT NOT NULL,
+    norm_path       TEXT NOT NULL UNIQUE,
+    git_common_dir  TEXT,
+    created_at      TEXT NOT NULL
+);
+INSERT INTO projects_v060 (id, name, display_path, norm_path, git_common_dir, created_at)
+    SELECT id, name, display_path, norm_path, git_common_dir, created_at FROM projects;
+DROP TABLE projects;
+ALTER TABLE projects_v060 RENAME TO projects;
+
+CREATE TABLE plugins (
+    id                    TEXT PRIMARY KEY,
+    name                  TEXT NOT NULL,
+    version               TEXT,
+    creator               TEXT NOT NULL DEFAULT '',
+    marketplace           TEXT,
+    harness_id            TEXT NOT NULL,
+    root_path             TEXT NOT NULL,
+    content_hash          TEXT NOT NULL,
+    manifest_json         TEXT NOT NULL DEFAULT '{}',
+    component_counts_json TEXT NOT NULL DEFAULT '{}',
+    discovered_at         TEXT NOT NULL
+);
+CREATE INDEX idx_plugins_harness ON plugins(harness_id);
+
+CREATE TABLE scan_runs (
+    id                TEXT PRIMARY KEY,
+    target_kind       TEXT NOT NULL,
+    target_ref        TEXT NOT NULL,
+    content_hash      TEXT NOT NULL,
+    engines_used_json TEXT NOT NULL DEFAULT '[]',
+    llm_mode          TEXT NOT NULL DEFAULT 'off',
+    llm_provider      TEXT,
+    llm_model         TEXT,
+    llm_effort        TEXT,
+    verdict           TEXT NOT NULL CHECK (verdict IN ('APPROVE', 'CAUTION', 'REJECT')),
+    risk_score        INTEGER NOT NULL DEFAULT 0,
+    summary           TEXT NOT NULL DEFAULT '',
+    llm_details_json  TEXT NOT NULL DEFAULT '{}',
+    created_at        TEXT NOT NULL
+);
+CREATE INDEX idx_scan_runs_target ON scan_runs(target_kind, target_ref, created_at DESC);
+
+CREATE TABLE scan_findings (
+    id          TEXT PRIMARY KEY,
+    scan_run_id TEXT NOT NULL REFERENCES scan_runs(id) ON DELETE CASCADE,
+    engine      TEXT NOT NULL,
+    rule_id     TEXT NOT NULL,
+    category    TEXT NOT NULL DEFAULT '',
+    severity    TEXT NOT NULL CHECK (severity IN ('clean', 'low', 'medium', 'high', 'critical')),
+    file_path   TEXT NOT NULL,
+    start_line  INTEGER NOT NULL DEFAULT 1,
+    message     TEXT NOT NULL,
+    fingerprint TEXT NOT NULL
+);
+CREATE INDEX idx_scan_findings_run ON scan_findings(scan_run_id);
+
+CREATE TABLE quarantine_entries (
+    id                 TEXT PRIMARY KEY,
+    input_kind         TEXT NOT NULL CHECK (input_kind IN ('git', 'markdown', 'local_copy')),
+    source_label       TEXT NOT NULL,
+    local_path         TEXT NOT NULL,
+    size_bytes         INTEGER NOT NULL DEFAULT 0,
+    latest_scan_run_id TEXT REFERENCES scan_runs(id) ON DELETE SET NULL,
+    created_at         TEXT NOT NULL,
+    expires_at         TEXT NOT NULL
+);
+CREATE INDEX idx_quarantine_entries_expires ON quarantine_entries(expires_at);
+
+CREATE TABLE tool_versions (
+    tool_id           TEXT PRIMARY KEY,
+    installed_version TEXT,
+    latest_version    TEXT,
+    binary_path       TEXT,
+    last_checked_at   TEXT,
+    status            TEXT NOT NULL DEFAULT 'missing'
+);
+"#;
+
 static MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
     Migrations::from_iter([
         M::up(MIGRATION_1_SQL),
         M::up(MIGRATION_2_SQL),
         M::up(MIGRATION_3_SQL),
+        M::up(MIGRATION_4_SQL),
     ])
 });
 
 pub fn now_rfc3339() -> String {
     time::OffsetDateTime::now_utc()
+        .format(&Rfc3339)
+        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into())
+}
+
+pub fn now_plus_days_rfc3339(days: i64) -> String {
+    (time::OffsetDateTime::now_utc() + time::Duration::days(days))
         .format(&Rfc3339)
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into())
 }
@@ -188,24 +282,82 @@ pub struct SkillRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ProfileRecord {
-    pub id: String,
-    pub name: String,
-    pub description: String,
-    pub created_at: String,
-    pub updated_at: String,
-    pub skill_slugs: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProjectRecord {
     pub id: String,
     pub name: String,
     pub display_path: String,
     pub norm_path: String,
     pub git_common_dir: Option<String>,
-    pub active_profile_id: Option<String>,
     pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PluginRecord {
+    pub id: String,
+    pub name: String,
+    pub version: Option<String>,
+    pub creator: String,
+    pub marketplace: Option<String>,
+    pub harness_id: String,
+    pub root_path: String,
+    pub content_hash: String,
+    pub manifest_json: String,
+    pub component_counts_json: String,
+    pub discovered_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScanRunRecord {
+    pub id: String,
+    pub target_kind: String,
+    pub target_ref: String,
+    pub content_hash: String,
+    pub engines_used_json: String,
+    pub llm_mode: String,
+    pub llm_provider: Option<String>,
+    pub llm_model: Option<String>,
+    pub llm_effort: Option<String>,
+    pub verdict: String,
+    pub risk_score: i64,
+    pub summary: String,
+    pub llm_details_json: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScanFindingRecord {
+    pub id: String,
+    pub scan_run_id: String,
+    pub engine: String,
+    pub rule_id: String,
+    pub category: String,
+    pub severity: String,
+    pub file_path: String,
+    pub start_line: i64,
+    pub message: String,
+    pub fingerprint: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QuarantineEntryRecord {
+    pub id: String,
+    pub input_kind: String,
+    pub source_label: String,
+    pub local_path: String,
+    pub size_bytes: i64,
+    pub latest_scan_run_id: Option<String>,
+    pub created_at: String,
+    pub expires_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ToolVersionRecord {
+    pub tool_id: String,
+    pub installed_version: Option<String>,
+    pub latest_version: Option<String>,
+    pub binary_path: Option<String>,
+    pub last_checked_at: Option<String>,
+    pub status: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -405,8 +557,8 @@ impl VaultDb {
     pub fn insert_project(&self, project: &ProjectRecord) -> Result<()> {
         self.conn.execute(
             r#"
-            INSERT INTO projects (id, name, display_path, norm_path, git_common_dir, active_profile_id, created_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            INSERT INTO projects (id, name, display_path, norm_path, git_common_dir, created_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
             "#,
             params![
                 project.id,
@@ -414,7 +566,6 @@ impl VaultDb {
                 project.display_path,
                 project.norm_path,
                 project.git_common_dir,
-                project.active_profile_id,
                 project.created_at,
             ],
         )?;
@@ -424,7 +575,7 @@ impl VaultDb {
     pub fn get_project(&self, id: &str) -> Result<Option<ProjectRecord>> {
         self.conn
             .query_row(
-                "SELECT id, name, display_path, norm_path, git_common_dir, active_profile_id, created_at FROM projects WHERE id = ?1",
+                "SELECT id, name, display_path, norm_path, git_common_dir, created_at FROM projects WHERE id = ?1",
                 params![id],
                 row_to_project,
             )
@@ -435,7 +586,7 @@ impl VaultDb {
     pub fn get_project_by_norm_path(&self, norm_path: &str) -> Result<Option<ProjectRecord>> {
         self.conn
             .query_row(
-                "SELECT id, name, display_path, norm_path, git_common_dir, active_profile_id, created_at FROM projects WHERE norm_path = ?1",
+                "SELECT id, name, display_path, norm_path, git_common_dir, created_at FROM projects WHERE norm_path = ?1",
                 params![norm_path],
                 row_to_project,
             )
@@ -445,19 +596,11 @@ impl VaultDb {
 
     pub fn list_projects(&self) -> Result<Vec<ProjectRecord>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, name, display_path, norm_path, git_common_dir, active_profile_id, created_at FROM projects ORDER BY name ASC, created_at ASC",
+            "SELECT id, name, display_path, norm_path, git_common_dir, created_at FROM projects ORDER BY name ASC, created_at ASC",
         )?;
         let rows = stmt.query_map([], row_to_project)?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(Into::into)
-    }
-
-    pub fn set_project_active_profile(&self, project_id: &str, profile_id: Option<&str>) -> Result<()> {
-        self.conn.execute(
-            "UPDATE projects SET active_profile_id = ?1 WHERE id = ?2",
-            params![profile_id, project_id],
-        )?;
-        Ok(())
     }
 
     pub fn delete_project(&self, id: &str) -> Result<bool> {
@@ -651,142 +794,313 @@ impl VaultDb {
         Ok(count > 0)
     }
 
-    // === Profiles ===
+    // === Plugins Registry Cache (v0.6.0) ===
 
-    pub fn upsert_profile(
-        &self,
-        id: &str,
-        name: &str,
-        description: &str,
-        skill_slugs: &[String],
-    ) -> Result<ProfileRecord> {
-        let now = now_rfc3339();
-        let existing_id: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT id FROM profiles WHERE name = ?1",
-                params![name],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let effective_id = existing_id.unwrap_or_else(|| id.to_string());
-
-        self.conn.execute(
-            r#"
-            INSERT INTO profiles (id, name, description, created_at, updated_at)
-            VALUES (?1, ?2, ?3, ?4, ?4)
-            ON CONFLICT(id) DO UPDATE SET
-                name = excluded.name,
-                description = excluded.description,
-                updated_at = excluded.updated_at
-            "#,
-            params![effective_id, name, description, now],
-        )?;
-
-        self.conn.execute(
-            "DELETE FROM profile_skills WHERE profile_id = ?1",
-            params![effective_id],
-        )?;
-        for slug in skill_slugs {
+    pub fn replace_plugins(&self, plugins: &[PluginRecord]) -> Result<()> {
+        self.conn.execute("DELETE FROM plugins", [])?;
+        for p in plugins {
             self.conn.execute(
-                "INSERT OR IGNORE INTO profile_skills (profile_id, skill_slug) VALUES (?1, ?2)",
-                params![effective_id, slug],
+                r#"
+                INSERT INTO plugins (
+                    id, name, version, creator, marketplace, harness_id,
+                    root_path, content_hash, manifest_json, component_counts_json, discovered_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                "#,
+                params![
+                    p.id,
+                    p.name,
+                    p.version,
+                    p.creator,
+                    p.marketplace,
+                    p.harness_id,
+                    p.root_path,
+                    p.content_hash,
+                    p.manifest_json,
+                    p.component_counts_json,
+                    p.discovered_at,
+                ],
             )?;
         }
-
-        self.get_profile(&effective_id)?
-            .ok_or_else(|| crate::error::SkillError::NotFound(format!("profile '{}'", effective_id)))
+        Ok(())
     }
 
-    pub fn get_profile(&self, id: &str) -> Result<Option<ProfileRecord>> {
-        let row = self
-            .conn
-            .query_row(
-                "SELECT id, name, description, created_at, updated_at FROM profiles WHERE id = ?1",
-                params![id],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, String>(4)?,
-                    ))
-                },
-            )
-            .optional()?;
-        let Some((id, name, description, created_at, updated_at)) = row else {
-            return Ok(None);
-        };
-        let skill_slugs = self.list_profile_skill_slugs(&id)?;
-        Ok(Some(ProfileRecord {
-            id,
-            name,
-            description,
-            created_at,
-            updated_at,
-            skill_slugs,
-        }))
-    }
-
-    pub fn get_profile_by_name(&self, name: &str) -> Result<Option<ProfileRecord>> {
-        let id: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT id FROM profiles WHERE name = ?1",
-                params![name],
-                |r| r.get(0),
-            )
-            .optional()?;
-        match id {
-            Some(id) => self.get_profile(&id),
-            None => Ok(None),
-        }
-    }
-
-    pub fn list_profiles(&self) -> Result<Vec<ProfileRecord>> {
+    pub fn list_plugins(&self) -> Result<Vec<PluginRecord>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, name, description, created_at, updated_at FROM profiles ORDER BY name ASC",
+            r#"
+            SELECT id, name, version, creator, marketplace, harness_id,
+                   root_path, content_hash, manifest_json, component_counts_json, discovered_at
+            FROM plugins ORDER BY harness_id, name
+            "#,
         )?;
-        let base_rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-            ))
-        })?;
-        let mut profiles = Vec::new();
-        for item in base_rows {
-            let (id, name, description, created_at, updated_at) = item?;
-            let skill_slugs = self.list_profile_skill_slugs(&id)?;
-            profiles.push(ProfileRecord {
-                id,
-                name,
-                description,
-                created_at,
-                updated_at,
-                skill_slugs,
-            });
-        }
-        Ok(profiles)
+        let rows = stmt.query_map([], row_to_plugin)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
     }
 
-    pub fn delete_profile(&self, id: &str) -> Result<bool> {
+    // === Security Scan Runs & Findings (v0.6.0) ===
+
+    pub fn insert_scan_run(
+        &self,
+        run: &ScanRunRecord,
+        findings: &[ScanFindingRecord],
+    ) -> Result<()> {
+        self.conn.execute(
+            r#"
+            INSERT INTO scan_runs (
+                id, target_kind, target_ref, content_hash, engines_used_json,
+                llm_mode, llm_provider, llm_model, llm_effort, verdict,
+                risk_score, summary, llm_details_json, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+            "#,
+            params![
+                run.id,
+                run.target_kind,
+                run.target_ref,
+                run.content_hash,
+                run.engines_used_json,
+                run.llm_mode,
+                run.llm_provider,
+                run.llm_model,
+                run.llm_effort,
+                run.verdict,
+                run.risk_score,
+                run.summary,
+                run.llm_details_json,
+                run.created_at,
+            ],
+        )?;
+        for f in findings {
+            self.conn.execute(
+                r#"
+                INSERT INTO scan_findings (
+                    id, scan_run_id, engine, rule_id, category, severity,
+                    file_path, start_line, message, fingerprint
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                "#,
+                params![
+                    f.id,
+                    f.scan_run_id,
+                    f.engine,
+                    f.rule_id,
+                    f.category,
+                    f.severity,
+                    f.file_path,
+                    f.start_line,
+                    f.message,
+                    f.fingerprint,
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn update_scan_run_llm(
+        &self,
+        id: &str,
+        llm_mode: &str,
+        llm_provider: Option<&str>,
+        llm_model: Option<&str>,
+        llm_effort: Option<&str>,
+        verdict: &str,
+        risk_score: i64,
+        summary: &str,
+        llm_details_json: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            r#"
+            UPDATE scan_runs
+            SET llm_mode = ?2,
+                llm_provider = ?3,
+                llm_model = ?4,
+                llm_effort = ?5,
+                verdict = ?6,
+                risk_score = ?7,
+                summary = ?8,
+                llm_details_json = ?9
+            WHERE id = ?1
+            "#,
+            params![
+                id,
+                llm_mode,
+                llm_provider,
+                llm_model,
+                llm_effort,
+                verdict,
+                risk_score,
+                summary,
+                llm_details_json,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_scan_run(&self, id: &str) -> Result<Option<ScanRunRecord>> {
+        self.conn
+            .query_row(
+                r#"
+                SELECT id, target_kind, target_ref, content_hash, engines_used_json,
+                       llm_mode, llm_provider, llm_model, llm_effort, verdict,
+                       risk_score, summary, llm_details_json, created_at
+                FROM scan_runs WHERE id = ?1
+                "#,
+                params![id],
+                row_to_scan_run,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn list_latest_scan_runs(&self) -> Result<Vec<ScanRunRecord>> {
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT id, target_kind, target_ref, content_hash, engines_used_json,
+                   llm_mode, llm_provider, llm_model, llm_effort, verdict,
+                   risk_score, summary, llm_details_json, created_at
+            FROM scan_runs
+            ORDER BY created_at DESC
+            LIMIT 500
+            "#,
+        )?;
+        let rows = stmt.query_map([], row_to_scan_run)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn list_scan_findings(&self, scan_run_id: &str) -> Result<Vec<ScanFindingRecord>> {
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT id, scan_run_id, engine, rule_id, category, severity,
+                   file_path, start_line, message, fingerprint
+            FROM scan_findings WHERE scan_run_id = ?1
+            ORDER BY start_line ASC, file_path ASC
+            "#,
+        )?;
+        let rows = stmt.query_map(params![scan_run_id], row_to_scan_finding)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    // === 30-Day TTL Quarantine Entries (v0.6.0) ===
+
+    pub fn upsert_quarantine_entry(&self, entry: &QuarantineEntryRecord) -> Result<()> {
+        self.conn.execute(
+            r#"
+            INSERT INTO quarantine_entries (
+                id, input_kind, source_label, local_path, size_bytes,
+                latest_scan_run_id, created_at, expires_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            ON CONFLICT(id) DO UPDATE SET
+                size_bytes = excluded.size_bytes,
+                latest_scan_run_id = excluded.latest_scan_run_id
+            "#,
+            params![
+                entry.id,
+                entry.input_kind,
+                entry.source_label,
+                entry.local_path,
+                entry.size_bytes,
+                entry.latest_scan_run_id,
+                entry.created_at,
+                entry.expires_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_quarantine_entry(&self, id: &str) -> Result<Option<QuarantineEntryRecord>> {
+        self.conn
+            .query_row(
+                r#"
+                SELECT id, input_kind, source_label, local_path, size_bytes,
+                       latest_scan_run_id, created_at, expires_at
+                FROM quarantine_entries WHERE id = ?1
+                "#,
+                params![id],
+                row_to_quarantine_entry,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn list_quarantine_entries(&self) -> Result<Vec<QuarantineEntryRecord>> {
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT id, input_kind, source_label, local_path, size_bytes,
+                   latest_scan_run_id, created_at, expires_at
+            FROM quarantine_entries ORDER BY created_at DESC
+            "#,
+        )?;
+        let rows = stmt.query_map([], row_to_quarantine_entry)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn list_expired_quarantine_entries(&self, now_iso: &str) -> Result<Vec<QuarantineEntryRecord>> {
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT id, input_kind, source_label, local_path, size_bytes,
+                   latest_scan_run_id, created_at, expires_at
+            FROM quarantine_entries WHERE expires_at <= ?1
+            "#,
+        )?;
+        let rows = stmt.query_map(params![now_iso], row_to_quarantine_entry)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn delete_quarantine_entry(&self, id: &str) -> Result<bool> {
         let count = self
             .conn
-            .execute("DELETE FROM profiles WHERE id = ?1", params![id])?;
+            .execute("DELETE FROM quarantine_entries WHERE id = ?1", params![id])?;
         Ok(count > 0)
     }
 
-    fn list_profile_skill_slugs(&self, profile_id: &str) -> Result<Vec<String>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT skill_slug FROM profile_skills WHERE profile_id = ?1 ORDER BY skill_slug ASC",
+    pub fn quarantine_entry_count(&self) -> Result<usize> {
+        let count: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM quarantine_entries", [], |r| r.get(0))?;
+        Ok(count.max(0) as usize)
+    }
+
+    // === Managed Tool Versions (v0.6.0) ===
+
+    pub fn upsert_tool_version(&self, rec: &ToolVersionRecord) -> Result<()> {
+        self.conn.execute(
+            r#"
+            INSERT INTO tool_versions (
+                tool_id, installed_version, latest_version, binary_path, last_checked_at, status
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            ON CONFLICT(tool_id) DO UPDATE SET
+                installed_version = COALESCE(excluded.installed_version, tool_versions.installed_version),
+                latest_version = COALESCE(excluded.latest_version, tool_versions.latest_version),
+                binary_path = COALESCE(excluded.binary_path, tool_versions.binary_path),
+                last_checked_at = COALESCE(excluded.last_checked_at, tool_versions.last_checked_at),
+                status = excluded.status
+            "#,
+            params![
+                rec.tool_id,
+                rec.installed_version,
+                rec.latest_version,
+                rec.binary_path,
+                rec.last_checked_at,
+                rec.status,
+            ],
         )?;
-        let rows = stmt.query_map(params![profile_id], |r| r.get::<_, String>(0))?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
+        Ok(())
+    }
+
+    pub fn get_tool_version(&self, tool_id: &str) -> Result<Option<ToolVersionRecord>> {
+        self.conn
+            .query_row(
+                "SELECT tool_id, installed_version, latest_version, binary_path, last_checked_at, status FROM tool_versions WHERE tool_id = ?1",
+                params![tool_id],
+                row_to_tool_version,
+            )
+            .optional()
             .map_err(Into::into)
+    }
+
+    pub fn list_tool_versions(&self) -> Result<Vec<ToolVersionRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT tool_id, installed_version, latest_version, binary_path, last_checked_at, status FROM tool_versions ORDER BY tool_id",
+        )?;
+        let rows = stmt.query_map([], row_to_tool_version)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
     }
 
     // === Scan Baselines ===
@@ -1097,8 +1411,81 @@ fn row_to_project(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProjectRecord> {
         display_path: r.get(2)?,
         norm_path: r.get(3)?,
         git_common_dir: r.get(4)?,
-        active_profile_id: r.get(5)?,
+        created_at: r.get(5)?,
+    })
+}
+
+fn row_to_plugin(r: &rusqlite::Row<'_>) -> rusqlite::Result<PluginRecord> {
+    Ok(PluginRecord {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        version: r.get(2)?,
+        creator: r.get(3)?,
+        marketplace: r.get(4)?,
+        harness_id: r.get(5)?,
+        root_path: r.get(6)?,
+        content_hash: r.get(7)?,
+        manifest_json: r.get(8)?,
+        component_counts_json: r.get(9)?,
+        discovered_at: r.get(10)?,
+    })
+}
+
+fn row_to_scan_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScanRunRecord> {
+    Ok(ScanRunRecord {
+        id: r.get(0)?,
+        target_kind: r.get(1)?,
+        target_ref: r.get(2)?,
+        content_hash: r.get(3)?,
+        engines_used_json: r.get(4)?,
+        llm_mode: r.get(5)?,
+        llm_provider: r.get(6)?,
+        llm_model: r.get(7)?,
+        llm_effort: r.get(8)?,
+        verdict: r.get(9)?,
+        risk_score: r.get(10)?,
+        summary: r.get(11)?,
+        llm_details_json: r.get(12)?,
+        created_at: r.get(13)?,
+    })
+}
+
+fn row_to_scan_finding(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScanFindingRecord> {
+    Ok(ScanFindingRecord {
+        id: r.get(0)?,
+        scan_run_id: r.get(1)?,
+        engine: r.get(2)?,
+        rule_id: r.get(3)?,
+        category: r.get(4)?,
+        severity: r.get(5)?,
+        file_path: r.get(6)?,
+        start_line: r.get(7)?,
+        message: r.get(8)?,
+        fingerprint: r.get(9)?,
+    })
+}
+
+fn row_to_quarantine_entry(r: &rusqlite::Row<'_>) -> rusqlite::Result<QuarantineEntryRecord> {
+    Ok(QuarantineEntryRecord {
+        id: r.get(0)?,
+        input_kind: r.get(1)?,
+        source_label: r.get(2)?,
+        local_path: r.get(3)?,
+        size_bytes: r.get(4)?,
+        latest_scan_run_id: r.get(5)?,
         created_at: r.get(6)?,
+        expires_at: r.get(7)?,
+    })
+}
+
+fn row_to_tool_version(r: &rusqlite::Row<'_>) -> rusqlite::Result<ToolVersionRecord> {
+    Ok(ToolVersionRecord {
+        tool_id: r.get(0)?,
+        installed_version: r.get(1)?,
+        latest_version: r.get(2)?,
+        binary_path: r.get(3)?,
+        last_checked_at: r.get(4)?,
+        status: r.get(5)?,
     })
 }
 
@@ -1158,7 +1545,6 @@ mod tests {
             display_path: r"D:\Projects\App\".into(),
             norm_path: normalize_path_str(r"D:\Projects\App\"),
             git_common_dir: None,
-            active_profile_id: None,
             created_at: now_rfc3339(),
         };
         db.insert_project(&p1).unwrap();
@@ -1169,7 +1555,6 @@ mod tests {
             display_path: "d:/projects/app".into(),
             norm_path: normalize_path_str("d:/projects/app"),
             git_common_dir: None,
-            active_profile_id: None,
             created_at: now_rfc3339(),
         };
         assert!(db.insert_project(&p2).is_err());
@@ -1209,7 +1594,6 @@ mod tests {
             display_path: "D:/repo".into(),
             norm_path: "d:/repo".into(),
             git_common_dir: None,
-            active_profile_id: None,
             created_at: now.clone(),
         })
         .unwrap();
@@ -1258,5 +1642,100 @@ mod tests {
 
         assert!(db.delete_skill_group(" local:unslop ").unwrap());
         assert_eq!(db.list_skill_groups().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn v060_quarantine_ttl_and_scan_runs_roundtrip() {
+        let db = VaultDb::open_in_memory().unwrap();
+        let run = ScanRunRecord {
+            id: new_uuid_v7(),
+            target_kind: "quarantine".into(),
+            target_ref: "q-1".into(),
+            content_hash: "sha256:1234".into(),
+            engines_used_json: r#"["builtin"]"#.into(),
+            llm_mode: "off".into(),
+            llm_provider: None,
+            llm_model: None,
+            llm_effort: None,
+            verdict: "CAUTION".into(),
+            risk_score: 40,
+            summary: "1 medium finding".into(),
+            llm_details_json: "{}".into(),
+            created_at: now_rfc3339(),
+        };
+        let finding = ScanFindingRecord {
+            id: new_uuid_v7(),
+            scan_run_id: run.id.clone(),
+            engine: "SkillSpector".into(),
+            rule_id: "LP1".into(),
+            category: "privilege".into(),
+            severity: "medium".into(),
+            file_path: "SKILL.md".into(),
+            start_line: 10,
+            message: "Broad tool".into(),
+            fingerprint: "fp1".into(),
+        };
+        db.insert_scan_run(&run, &[finding]).unwrap();
+        assert_eq!(db.list_scan_findings(&run.id).unwrap().len(), 1);
+
+        db.upsert_quarantine_entry(&QuarantineEntryRecord {
+            id: "q-expired".into(),
+            input_kind: "markdown".into(),
+            source_label: "test.md".into(),
+            local_path: "C:/tmp/q-expired".into(),
+            size_bytes: 120,
+            latest_scan_run_id: Some(run.id.clone()),
+            created_at: "2020-01-01T00:00:00Z".into(),
+            expires_at: "2020-02-01T00:00:00Z".into(),
+        })
+        .unwrap();
+        db.upsert_quarantine_entry(&QuarantineEntryRecord {
+            id: "q-fresh".into(),
+            input_kind: "git".into(),
+            source_label: "https://github.com/a/b".into(),
+            local_path: "C:/tmp/q-fresh".into(),
+            size_bytes: 2048,
+            latest_scan_run_id: None,
+            created_at: now_rfc3339(),
+            expires_at: now_plus_days_rfc3339(30),
+        })
+        .unwrap();
+        let expired = db.list_expired_quarantine_entries(&now_rfc3339()).unwrap();
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].id, "q-expired");
+        assert!(db.delete_quarantine_entry("q-expired").unwrap());
+        assert_eq!(db.quarantine_entry_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn migrations_upgrade_from_v3_with_legacy_rows() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let v1_to_v3 = Migrations::from_iter([
+            M::up(MIGRATION_1_SQL),
+            M::up(MIGRATION_2_SQL),
+            M::up(MIGRATION_3_SQL),
+        ]);
+        v1_to_v3.to_latest(&mut conn).unwrap();
+
+        // Seed v3 rows across legacy tables (profiles, profile_skills, projects.active_profile_id)
+        conn.execute(
+            "INSERT INTO profiles (id, name, description, created_at, updated_at) VALUES ('p1', 'work', 'Legacy profile', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projects (id, name, display_path, norm_path, active_profile_id, created_at) VALUES ('proj1', 'repo', 'C:/repo', 'c:/repo', 'p1', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+
+        // Upgrade through MIGRATION_4_SQL and validate new schema + preserved project row
+        MIGRATIONS.to_latest(&mut conn).unwrap();
+        let db = VaultDb { conn };
+        let projects = db.list_projects().unwrap();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].name, "repo");
+        assert_eq!(db.quarantine_entry_count().unwrap(), 0);
+        assert!(db.list_latest_scan_runs().unwrap().is_empty());
     }
 }

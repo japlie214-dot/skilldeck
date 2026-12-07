@@ -3,12 +3,10 @@ import {
   AlertTriangle,
   ChevronDown,
   ChevronRight,
-  Download,
   Layers,
-  Plus,
+  Package,
   Search,
   Upload,
-  X,
 } from 'lucide-react';
 import { api } from '../api/client';
 import {
@@ -18,34 +16,31 @@ import {
   type GroupByMode,
   type UnifiedSkillRow,
 } from '../api/grouping';
-import type {
-  DirectoryDiff,
-  ProjectionRecord,
-  TargetInfo,
-  WorkbenchSnapshot,
-} from '../api/types';
+import type { TargetInfo, WorkbenchSnapshot } from '../api/types';
 import { BudgetBar } from '../components/BudgetBar';
 import { ColumnHeaderHelp, HoverTip } from '../components/ColumnHeaderHelp';
-import { DiffViewer } from '../components/DiffViewer';
 import { SkillActionMenu, type ActionMenuAnchor } from '../components/SkillActionMenu';
-import { StatusDot, StatusPill, driftTone, riskTone } from '../components/StatusPill';
+import { StatusPill, riskTone } from '../components/StatusPill';
 
-type OriginFilter = 'all' | 'vault' | 'local' | 'plugins' | 'risks' | 'drifted';
+type OriginFilter = 'all' | 'local' | 'plugins' | 'diffs' | 'risks';
 
 export const MatrixView: React.FC<{
   workbench: WorkbenchSnapshot | null;
   onRefresh: () => Promise<void>;
   onInspectSkill: (
     row: UnifiedSkillRow,
-    editMode?: boolean,
-    pathOverride?: { path: string; originLabel?: string },
+    copyOverride?: {
+      path: string;
+      originLabel?: string;
+      initialTab?: 'preview' | 'copies' | 'manifest' | 'security';
+    },
   ) => void;
   onGoQuarantine: () => void;
   onNotify: (msg: string) => void;
 }> = ({ workbench, onRefresh, onInspectSkill, onGoQuarantine, onNotify }) => {
-  const matrix = workbench?.matrix ?? null;
-  const adoptScan = workbench?.adopt_scan ?? null;
   const refreshing = workbench?.refreshing ?? false;
+  const targets = workbench?.targets ?? [];
+  const triggerOverlaps = workbench?.trigger_overlaps ?? [];
 
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<OriginFilter>('all');
@@ -57,68 +52,22 @@ export const MatrixView: React.FC<{
   const [menuAnchor, setMenuAnchor] = useState<ActionMenuAnchor | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
 
-  // Drift diff modal state
-  const driftDialogRef = useRef<HTMLDialogElement | null>(null);
-  const [driftProj, setDriftProj] = useState<ProjectionRecord | null>(null);
-  const [driftDiff, setDriftDiff] = useState<DirectoryDiff | null>(null);
-  const [resolving, setResolving] = useState(false);
-
-  // Local conflict modal state
-  const conflictDialogRef = useRef<HTMLDialogElement | null>(null);
-  const [activeConflictRow, setActiveConflictRow] = useState<UnifiedSkillRow | null>(null);
-  const [conflictPickPath, setConflictPickPath] = useState<string>('');
-
-  // New skill modal state
-  const newDialogRef = useRef<HTMLDialogElement | null>(null);
-  const [newName, setNewName] = useState('');
-  const [newDesc, setNewDesc] = useState('');
-  const [newScripts, setNewScripts] = useState(false);
-  const [newRefs, setNewRefs] = useState(false);
-  const [creating, setCreating] = useState(false);
-  const [createErr, setCreateErr] = useState<string | null>(null);
-
   const searchRef = useRef<HTMLInputElement | null>(null);
-
-  // Light-dismiss fallback for browsers lacking closedby="any"
-  useEffect(() => {
-    if ('closedBy' in HTMLDialogElement.prototype) return;
-    const dialogs = [driftDialogRef.current, conflictDialogRef.current, newDialogRef.current].filter(
-      (d): d is HTMLDialogElement => d !== null,
-    );
-    const cleanups = dialogs.map((dialog) => {
-      const onClick = (e: MouseEvent) => {
-        if (e.target === dialog) dialog.close();
-      };
-      dialog.addEventListener('click', onClick);
-      return () => dialog.removeEventListener('click', onClick);
-    });
-    return () => cleanups.forEach((fn) => fn());
-  }, []);
 
   const allRows = useMemo(() => normalizeWorkbenchRows(workbench), [workbench]);
 
   const counts = useMemo(() => {
-    let vault = 0;
     let local = 0;
     let plugins = 0;
+    let diffs = 0;
     let risks = 0;
-    let drifted = 0;
     for (const r of allRows) {
-      if (r.origins.includes('vault')) vault += 1;
-      if (r.origins.some((o) => o === 'local' || o === 'local_conflict')) local += 1;
+      if (r.origins.includes('local')) local += 1;
       if (r.origins.some((o) => o === 'plugin' || o === 'builtin')) plugins += 1;
-
+      if (r.hasVersionDrift || r.hasHashDivergence) diffs += 1;
       if (r.riskGrade !== 'clean' && r.riskGrade !== 'low') risks += 1;
-      if (
-        r.kind === 'vault' &&
-        Object.values(r.targetCells).some(
-          (c) => c.projection && c.projection.drift_state !== 'synced',
-        )
-      ) {
-        drifted += 1;
-      }
     }
-    return { all: allRows.length, vault, local, plugins, risks, drifted };
+    return { all: allRows.length, local, plugins, diffs, risks };
   }, [allRows]);
 
   const existingGroups = useMemo(() => {
@@ -130,10 +79,9 @@ export const MatrixView: React.FC<{
   }, [workbench?.groups]);
 
   const visibleTargets: TargetInfo[] = useMemo(() => {
-    if (!matrix) return [];
-    if (showAllTargets) return matrix.targets;
-    return matrix.targets.filter((t) => !t.def.secondary || t.detected);
-  }, [matrix, showAllTargets]);
+    if (showAllTargets) return targets;
+    return targets.filter((t) => !t.def.secondary || t.detected);
+  }, [targets, showAllTargets]);
 
   const filteredRows = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -144,25 +92,16 @@ export const MatrixView: React.FC<{
           row.description.toLowerCase().includes(q) ||
           row.creator.toLowerCase().includes(q) ||
           row.runtimeLabel.toLowerCase().includes(q) ||
+          (row.pluginGroupName?.toLowerCase().includes(q) ?? false) ||
           (row.customGroup?.toLowerCase().includes(q) ?? false);
         if (!match) return false;
       }
-      if (filter === 'vault') return row.origins.includes('vault');
-      if (filter === 'local') {
-        return row.origins.some((o) => o === 'local' || o === 'local_conflict');
-      }
+      if (filter === 'local') return row.origins.includes('local');
       if (filter === 'plugins') {
         return row.origins.some((o) => o === 'plugin' || o === 'builtin');
       }
+      if (filter === 'diffs') return row.hasVersionDrift || row.hasHashDivergence;
       if (filter === 'risks') return row.riskGrade !== 'clean' && row.riskGrade !== 'low';
-      if (filter === 'drifted') {
-        return (
-          row.kind === 'vault' &&
-          Object.values(row.targetCells).some(
-            (c) => c.projection && c.projection.drift_state !== 'synced',
-          )
-        );
-      }
       return true;
     });
   }, [allRows, query, filter]);
@@ -220,114 +159,7 @@ export const MatrixView: React.FC<{
     return () => window.removeEventListener('keydown', onKey);
   }, [filteredRows, selectedItemKey, menuAnchor]);
 
-  const openDriftDrawer = async (proj: ProjectionRecord) => {
-    setDriftProj(proj);
-    setDriftDiff(null);
-    driftDialogRef.current?.showModal();
-    try {
-      const diff = await api.getProjectionDiff(proj.id);
-      setDriftDiff(diff);
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Failed to load diff');
-    }
-  };
-
-  const handleResolveDrift = async (action: 'promote' | 'revert') => {
-    if (!driftProj) return;
-    setResolving(true);
-    try {
-      await api.resolveProjection(driftProj.id, action);
-      driftDialogRef.current?.close();
-      await onRefresh();
-      onNotify(`Resolved drift for ${driftProj.skill_slug} via ${action}`);
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Resolve failed');
-    } finally {
-      setResolving(false);
-    }
-  };
-
-  const handleToggleTarget = async (row: UnifiedSkillRow, targetId: string) => {
-    if (!matrix || row.kind !== 'vault') return;
-    const key = `${row.slug}:${targetId}`;
-    setBusyKey(key);
-    const existing = row.targetCells[targetId]?.projection;
-    const nextEnabled = !(existing?.enabled ?? false);
-    try {
-      await api.putProjection({
-        skill_slug: row.slug,
-        target_id: targetId,
-        scope: matrix.scope,
-        project_id: matrix.project_id,
-        enabled: nextEnabled,
-      });
-      await onRefresh();
-      onNotify(`${nextEnabled ? 'Enabled' : 'Disabled'} ${row.slug} on ${targetId}`);
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Toggle failed');
-    } finally {
-      setBusyKey(null);
-    }
-  };
-
-  const handleToggleGitExclude = async (row: UnifiedSkillRow) => {
-    if (!matrix || matrix.scope !== 'project' || row.kind !== 'vault') return;
-    const projs = Object.values(row.targetCells)
-      .map((c) => c.projection)
-      .filter((p): p is ProjectionRecord => Boolean(p));
-    if (projs.length === 0) return;
-    const nextExclude = !projs.some((p) => p.git_exclude);
-    try {
-      for (const p of projs) {
-        await api.putProjection({
-          skill_slug: p.skill_slug,
-          target_id: p.target_id,
-          scope: 'project',
-          project_id: matrix.project_id,
-          enabled: p.enabled,
-          git_exclude: nextExclude,
-        });
-      }
-      await onRefresh();
-      onNotify(
-        nextExclude
-          ? `Added ${row.slug} to .git/info/exclude`
-          : `Marked ${row.slug} committed`,
-      );
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Failed to update git exclude');
-    }
-  };
-
-  const handleAdoptOne = async (row: UnifiedSkillRow, chosenPath?: string) => {
-    const path = chosenPath ?? row.primaryPath;
-    if (!path) return;
-    setBusyKey(row.itemKey);
-    try {
-      await api.adoptApply([{ slug: row.slug, chosen_path: path }], true);
-      await onRefresh();
-      onNotify(`Adopted '${row.slug}' into Vault`);
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : `Failed to adopt ${row.slug}`);
-    } finally {
-      setBusyKey(null);
-    }
-  };
-
-  const handleAdoptAllReady = async () => {
-    setBusyKey('__adopt_all__');
-    try {
-      const res = await api.adoptApply([], true);
-      await onRefresh();
-      onNotify(`Adopted ${res.adopted_slugs.length} local skill(s) into Vault`);
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Adopt all failed');
-    } finally {
-      setBusyKey(null);
-    }
-  };
-
-  const handleStagePlugin = async (row: UnifiedSkillRow, sourcePath?: string) => {
+  const handleInspectQuarantine = async (row: UnifiedSkillRow, sourcePath?: string) => {
     const src = sourcePath ?? row.primaryPath;
     if (!src) return;
     setBusyKey(row.itemKey);
@@ -337,24 +169,10 @@ export const MatrixView: React.FC<{
         source_type: 'local',
       });
       await onRefresh();
-      onNotify(`Copied '${row.slug}' to Quarantine for review`);
+      onNotify(`Staged read-only copy of '${row.slug}' in Quarantine sandbox`);
       onGoQuarantine();
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Failed to copy into Quarantine');
-    } finally {
-      setBusyKey(null);
-    }
-  };
-
-  const handleDeleteVaultSkill = async (slug: string) => {
-    if (!window.confirm(`Remove canonical skill '${slug}' from Vault (backup kept)?`)) return;
-    setBusyKey(`vault:${slug}`);
-    try {
-      await api.deleteSkill(slug, true);
-      await onRefresh();
-      onNotify(`Removed ${slug} from Vault`);
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Delete failed');
+      onNotify(err instanceof Error ? err.message : 'Failed to stage copy in Quarantine');
     } finally {
       setBusyKey(null);
     }
@@ -397,47 +215,17 @@ export const MatrixView: React.FC<{
     }
   };
 
-  const handleCreateSkill = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setCreating(true);
-    setCreateErr(null);
-    try {
-      const created = await api.createSkill({
-        name: newName.trim(),
-        description: newDesc.trim(),
-        create_scripts: newScripts,
-        create_references: newRefs,
-      });
-      newDialogRef.current?.close();
-      setNewName('');
-      setNewDesc('');
-      setNewScripts(false);
-      setNewRefs(false);
-      await onRefresh();
-      const syntheticRow = normalizeWorkbenchRows(workbench).find((r) => r.slug === created.slug);
-      if (syntheticRow) {
-        onInspectSkill(syntheticRow, true);
-      }
-    } catch (err) {
-      setCreateErr(err instanceof Error ? err.message : 'Failed to create skill');
-    } finally {
-      setCreating(false);
-    }
-  };
-
-  const readyCount = adoptScan?.ready.length ?? 0;
-
   const filterChips: Array<{ id: OriginFilter; label: string; count?: number }> = [
     { id: 'all', label: 'All', count: counts.all },
-    { id: 'vault', label: 'Vault', count: counts.vault },
-    { id: 'local', label: 'Local unmanaged', count: counts.local },
+    { id: 'local', label: 'Independent', count: counts.local },
     { id: 'plugins', label: 'Plugins & Built-in', count: counts.plugins },
+    { id: 'diffs', label: 'Drifts / Diffs', count: counts.diffs },
     { id: 'risks', label: 'Risks', count: counts.risks },
-    { id: 'drifted', label: 'Drifted', count: counts.drifted },
   ];
 
   const groupModes: Array<{ id: GroupByMode; label: string }> = [
     { id: 'custom', label: 'My groups' },
+    { id: 'plugin', label: 'Plugin' },
     { id: 'creator', label: 'Creator' },
     { id: 'origin', label: 'Origin' },
     { id: 'runtime', label: 'Runtime' },
@@ -446,23 +234,24 @@ export const MatrixView: React.FC<{
   ];
 
   const showCreatorCol = groupBy !== 'creator';
-  const staticColCount = 3 + (showCreatorCol ? 1 : 0) + (matrix?.scope === 'project' ? 1 : 0);
+  const staticColCount = 3 + (showCreatorCol ? 1 : 0);
 
   return (
     <section
-      id="section-matrix"
+      id="section-inventory"
       tabIndex={-1}
-      aria-labelledby="matrix-heading"
-      className="flex flex-col gap-3 max-w-[1720px] animate-panel-enter"
+      aria-labelledby="inventory-heading"
+      className="flex flex-col gap-3 max-w-[1720px] scroll-mt-16 animate-panel-enter"
     >
       {/* Header & Top Action Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-3">
-          <h1 id="matrix-heading" className="text-[20px] font-medium tracking-tight text-[var(--text-primary)] m-0">
-            All skills
+          <h1 id="inventory-heading" className="text-[20px] font-medium tracking-tight text-[var(--text-primary)] m-0">
+            Inventory
           </h1>
           <span className="font-mono text-[12px] text-[var(--text-muted)] tabular-nums">
-            {filteredRows.length} shown · {counts.vault} vault · {counts.local} local · {counts.plugins} plugin/built-in
+            {filteredRows.length} shown · {counts.local} independent · {counts.plugins} plugin/built-in
+            {counts.diffs > 0 ? ` · ${counts.diffs} cross-harness diffs` : ''}
           </span>
         </div>
 
@@ -475,7 +264,7 @@ export const MatrixView: React.FC<{
               aria-hidden="true"
             />
             <label htmlFor="matrix-search" className="visually-hidden">
-              Search all skills
+              Search all skills and plugins
             </label>
             <input
               ref={searchRef}
@@ -483,44 +272,20 @@ export const MatrixView: React.FC<{
               type="search"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="Search skills, creators, groups"
-              className="h-8 w-64 pl-8 pr-8 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[13px] text-[var(--text-primary)]"
+              placeholder="Search skills, plugins, creators, groups"
+              className="h-8 w-72 pl-8 pr-8 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[13px] text-[var(--text-primary)]"
             />
             <kbd className="keycap absolute right-2 top-1/2 -translate-y-1/2 pointer-events-none">
               /
             </kbd>
           </div>
 
-          {readyCount > 0 && (
-            <button
-              type="button"
-              disabled={busyKey !== null}
-              onClick={handleAdoptAllReady}
-              className="inline-flex items-center gap-1.5 h-8 px-3 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-raised)] disabled:opacity-50"
-            >
-              <Download size={14} strokeWidth={1.5} className="text-[var(--status-warn)]" aria-hidden="true" />
-              <span>{busyKey === '__adopt_all__' ? 'Adopting…' : `Adopt all local (${readyCount})`}</span>
-            </button>
-          )}
-
           <button
             type="button"
             onClick={() => setShowAllTargets((v) => !v)}
             className="h-8 px-2.5 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
           >
-            {showAllTargets ? 'Hide undetected' : 'All targets'}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setCreateErr(null);
-              newDialogRef.current?.showModal();
-            }}
-            className="inline-flex items-center gap-1.5 h-8 px-3 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[13px] text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
-          >
-            <Plus size={14} strokeWidth={1.5} aria-hidden="true" />
-            <span>New skill</span>
+            {showAllTargets ? 'Hide undetected' : 'All harnesses'}
           </button>
 
           <button
@@ -529,12 +294,12 @@ export const MatrixView: React.FC<{
             className="inline-flex items-center gap-1.5 h-8 px-3 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[13px] text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
           >
             <Upload size={14} strokeWidth={1.5} aria-hidden="true" />
-            <span>Ingest</span>
+            <span>Quarantine sandbox</span>
           </button>
         </div>
       </div>
 
-      {/* Filter Chips + Grouping Bar (Grouping ON by default!) */}
+      {/* Filter Chips + Grouping Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3 py-1">
         <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Skill filters">
           {filterChips.map((c) => {
@@ -587,14 +352,14 @@ export const MatrixView: React.FC<{
       </div>
 
       {/* Trigger Overlap Notice */}
-      {matrix && matrix.trigger_overlaps.length > 0 && (
+      {triggerOverlaps.length > 0 && (
         <div className="flex items-start gap-2.5 px-3 py-2 rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[12px] text-[var(--text-secondary)]">
           <AlertTriangle size={15} strokeWidth={1.5} className="text-[var(--status-warn)] shrink-0 mt-0.5" aria-hidden="true" />
           <div>
             <span className="font-medium text-[var(--text-primary)]">
-              {matrix.trigger_overlaps.length} trigger overlap(s) detected:
+              {triggerOverlaps.length} trigger overlap(s) detected:
             </span>{' '}
-            {matrix.trigger_overlaps
+            {triggerOverlaps
               .slice(0, 3)
               .map((o) => `${o.skill_a} ↔ ${o.skill_b} (${Math.round(o.similarity * 100)}%)`)
               .join(' · ')}
@@ -602,18 +367,18 @@ export const MatrixView: React.FC<{
         </div>
       )}
 
-      {/* Single Unified Grouped Skills Table */}
+      {/* Read-only Grouped Inventory Table */}
       <div className="border border-[var(--border-hairline)] rounded-[8px] bg-[var(--bg-surface)] overflow-x-auto">
         <table className="w-full border-collapse text-left">
           <caption className="visually-hidden">
-            All Vault, local unmanaged, plugin, and built-in skills across detected targets
+            Read-only inventory of independent skills and plugin bundles across detected harnesses
           </caption>
           <thead>
             <tr className="border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)]">
-              <th scope="col" className="py-2.5 px-3 text-[12px] font-medium text-[var(--text-secondary)] min-w-[270px]">
+              <th scope="col" className="py-2.5 px-3 text-[12px] font-medium text-[var(--text-secondary)] min-w-[300px]">
                 <ColumnHeaderHelp
                   label="Skill & Summary"
-                  description="Click any row to open its contextual action popup (read SKILL.md, assign color group, adopt into vault, copy to quarantine, or toggle targets)."
+                  description="Click any row to open its contextual popup (Inspector Drawer, cross-harness diff, Quarantine scan, or color group)."
                 />
               </th>
               <th scope="col" className="py-2.5 px-3 text-[12px] font-medium text-[var(--text-secondary)] w-[110px]">
@@ -625,7 +390,7 @@ export const MatrixView: React.FC<{
               <th scope="col" className="py-2.5 px-3 text-[12px] font-medium text-[var(--text-secondary)] w-[96px]">
                 <ColumnHeaderHelp
                   label="Risk"
-                  description="Static security preflight grade computed from scripts/, SKILL.md prose, adversarial Unicode/ANSI bytes, and allowed-tools scope (not antivirus)."
+                  description="Static security preflight grade computed from scripts/, SKILL.md prose, adversarial Unicode/ANSI bytes, and allowed-tools scope (flag-only, never mutates live files)."
                   details={[
                     'clean / low: read-only tools or docs only',
                     'medium: scoped shell commands or raw IP/webhook URLs',
@@ -638,15 +403,7 @@ export const MatrixView: React.FC<{
                 <th scope="col" className="py-2.5 px-3 text-[12px] font-medium text-[var(--text-secondary)] w-[160px]">
                   <ColumnHeaderHelp
                     label="Creator"
-                    description="Author, organization, marketplace publisher, or local owner from SKILL.md metadata / plugin manifest."
-                  />
-                </th>
-              )}
-              {matrix?.scope === 'project' && (
-                <th scope="col" className="py-2.5 px-3 text-[12px] font-medium text-[var(--text-secondary)] w-[108px]">
-                  <ColumnHeaderHelp
-                    label="Git visibility"
-                    description="Controls whether Vault skills in this project stay committed or excluded via .git/info/exclude."
+                    description="Author, organization, marketplace publisher, or local owner from SKILL.md / plugin manifest."
                   />
                 </th>
               )}
@@ -680,13 +437,14 @@ export const MatrixView: React.FC<{
                   className="py-10 px-4 text-center text-[13px] text-[var(--text-muted)]"
                 >
                   {refreshing && allRows.length === 0
-                    ? 'Running background scan for local, vault, and plugin skills...'
-                    : 'No skills match your search or filter.'}
+                    ? 'Running background discovery across harnesses and plugins...'
+                    : 'No skills or plugins match your search or filter.'}
                 </td>
               </tr>
             ) : (
               groups.map((bucket) => {
                 const isCollapsed = groupBy !== 'none' && Boolean(collapsedGroups[bucket.key]);
+                const bundle = bucket.pluginBundle;
                 return (
                   <React.Fragment key={bucket.key}>
                     {groupBy !== 'none' && (
@@ -704,18 +462,18 @@ export const MatrixView: React.FC<{
                           colSpan={staticColCount + visibleTargets.length}
                           className="py-1.5 px-3"
                         >
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setCollapsedGroups((prev) => ({
-                                ...prev,
-                                [bucket.key]: !prev[bucket.key],
-                              }))
-                            }
-                            aria-expanded={!isCollapsed}
-                            className="w-full flex items-center justify-between gap-3 text-left"
-                          >
-                            <span className="inline-flex items-center gap-2">
+                          <div className="flex items-center justify-between gap-3">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setCollapsedGroups((prev) => ({
+                                  ...prev,
+                                  [bucket.key]: !prev[bucket.key],
+                                }))
+                              }
+                              aria-expanded={!isCollapsed}
+                              className="flex items-center gap-2 text-left min-w-0"
+                            >
                               {isCollapsed ? (
                                 <ChevronRight size={14} strokeWidth={2} aria-hidden="true" />
                               ) : (
@@ -726,6 +484,7 @@ export const MatrixView: React.FC<{
                                   style={{ '--group-color': bucket.colorHex } as React.CSSProperties}
                                   className="grp-dynamic-badge inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[4px] border text-[12px] font-medium"
                                 >
+                                  {bundle && <Package size={12} strokeWidth={1.8} aria-hidden="true" />}
                                   <span>{bucket.label}</span>
                                 </span>
                               ) : (
@@ -733,15 +492,57 @@ export const MatrixView: React.FC<{
                                   <span>{bucket.label}</span>
                                 </span>
                               )}
-                              <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
-                                {bucket.rows.length} skill{bucket.rows.length === 1 ? '' : 's'}
-                              </span>
-                            </span>
+                              {bundle && (
+                                <span className="font-mono text-[11px] text-[var(--text-secondary)] truncate">
+                                  {bundle.version ? `v${bundle.version} · ` : ''}
+                                  {bundle.creator}
+                                  {bundle.marketplace ? ` / ${bundle.marketplace}` : ''}
+                                  {' · '}
+                                  {bundle.component_counts.skills} skills
+                                  {bundle.component_counts.mcp_servers > 0
+                                    ? ` · ${bundle.component_counts.mcp_servers} MCP`
+                                    : ''}
+                                  {bundle.component_counts.hooks > 0
+                                    ? ` · ${bundle.component_counts.hooks} hooks`
+                                    : ''}
+                                  {bundle.component_counts.agents > 0
+                                    ? ` · ${bundle.component_counts.agents} agents`
+                                    : ''}
+                                  {bundle.component_counts.scripts > 0
+                                    ? ` · ${bundle.component_counts.scripts} scripts`
+                                    : ''}
+                                </span>
+                              )}
+                              {!bundle && (
+                                <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+                                  {bucket.rows.length} skill{bucket.rows.length === 1 ? '' : 's'}
+                                </span>
+                              )}
+                            </button>
 
-                            <span className="font-mono text-[11px] text-[var(--text-muted)] hidden sm:inline">
-                              Click any skill row for actions, reading & grouping
-                            </span>
-                          </button>
+                            {bundle ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const firstRow = bucket.rows[0];
+                                  if (firstRow) {
+                                    onInspectSkill(firstRow, {
+                                      path: bundle.root_path,
+                                      originLabel: `Plugin bundle (${bundle.plugin_name})`,
+                                      initialTab: 'manifest',
+                                    });
+                                  }
+                                }}
+                                className="font-mono text-[11px] px-2 py-0.5 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] shrink-0"
+                              >
+                                Inspect plugin manifest
+                              </button>
+                            ) : (
+                              <span className="font-mono text-[11px] text-[var(--text-muted)] hidden sm:inline">
+                                Click any row for actions & Inspector Drawer
+                              </span>
+                            )}
+                          </div>
                         </td>
                       </tr>
                     )}
@@ -751,10 +552,6 @@ export const MatrixView: React.FC<{
                         const isSelected = row.itemKey === selectedItemKey;
                         const isMenuOpen = menuAnchor?.row.itemKey === row.itemKey;
                         const rowColorHex = bucket.colorHex ?? row.customColorHex ?? null;
-                        const projs = Object.values(row.targetCells)
-                          .map((c) => c.projection)
-                          .filter((p): p is ProjectionRecord => Boolean(p));
-                        const isGitExcluded = projs.some((p) => p.git_exclude);
 
                         return (
                           <tr
@@ -784,39 +581,48 @@ export const MatrixView: React.FC<{
                                   : 'hover:bg-[var(--bg-subtle)]'
                             }`}
                           >
-                            {/* Skill & Concise 1-Line Summary */}
-                            <td className="px-3 py-2 max-w-[360px]">
+                            {/* Skill & Summary + Drift/Diff Signals */}
+                            <td className="px-3 py-2 max-w-[380px]">
                               <div className="flex flex-wrap items-center gap-1.5">
                                 <span className="font-mono text-[13px] font-medium text-[var(--text-primary)] truncate">
                                   {row.slug}
                                 </span>
                                 <span
                                   className={`font-mono text-[10px] px-1.5 py-0.5 rounded-[4px] border shrink-0 ${
-                                    row.kind === 'vault'
-                                      ? 'border-[var(--status-synced)] text-[var(--status-synced)]'
-                                      : row.kind === 'local'
-                                        ? 'border-[var(--status-warn)] text-[var(--status-warn)]'
-                                        : row.kind === 'local_conflict'
-                                          ? 'border-[var(--status-danger)] text-[var(--status-danger)]'
-                                          : 'border-[var(--border-hairline)] text-[var(--text-muted)]'
+                                    row.kind === 'local'
+                                      ? 'border-[var(--status-warn)] text-[var(--status-warn)]'
+                                      : 'border-[var(--border-hairline)] text-[var(--text-muted)]'
                                   }`}
                                 >
                                   {row.originLabel}
                                 </span>
-                                {row.copyCount > 1 && (
+                                {row.declaredVersion && !row.hasVersionDrift && (
+                                  <span className="font-mono text-[10px] px-1.5 py-0.5 rounded-[4px] border border-[var(--border-hairline)] text-[var(--text-muted)] shrink-0">
+                                    v{row.declaredVersion}
+                                  </span>
+                                )}
+                                {row.hasVersionDrift && (
                                   <span
-                                    title={
-                                      row.hasHashDivergence
-                                        ? `${row.copyCount} copies across ${row.runtimeLabel} have differing content`
-                                        : `${row.copyCount} identical copies across ${row.runtimeLabel}`
-                                    }
-                                    className={`font-mono text-[10px] px-1.5 py-0.5 rounded-[4px] border shrink-0 ${
-                                      row.hasHashDivergence
-                                        ? 'border-[var(--status-warn)] text-[var(--status-warn)]'
-                                        : 'border-[var(--border-hairline)] text-[var(--text-muted)]'
-                                    }`}
+                                    title={`Version drift across ${row.runtimeLabel}: ${row.declaredVersion}`}
+                                    className="font-mono text-[10px] px-1.5 py-0.5 rounded-[4px] border border-[var(--status-warn)] text-[var(--status-warn)] shrink-0"
                                   >
-                                    {row.copyCount} copies{row.hasHashDivergence ? ' · differs' : ''}
+                                    Version Drift ({row.declaredVersion})
+                                  </span>
+                                )}
+                                {row.hasHashDivergence && (
+                                  <span
+                                    title={`${row.copyCount} copies across ${row.runtimeLabel} share version/slug but differ by SHA-256`}
+                                    className="font-mono text-[10px] px-1.5 py-0.5 rounded-[4px] border border-[var(--status-warn)] text-[var(--status-warn)] shrink-0"
+                                  >
+                                    Content Diff ({row.copyCount})
+                                  </span>
+                                )}
+                                {!row.hasVersionDrift && !row.hasHashDivergence && row.copyCount > 1 && (
+                                  <span
+                                    title={`${row.copyCount} identical copies across ${row.runtimeLabel}`}
+                                    className="font-mono text-[10px] px-1.5 py-0.5 rounded-[4px] border border-[var(--border-hairline)] text-[var(--text-muted)] shrink-0"
+                                  >
+                                    {row.copyCount} copies
                                   </span>
                                 )}
                                 {row.customGroup && groupBy !== 'custom' && (
@@ -844,7 +650,7 @@ export const MatrixView: React.FC<{
                               </div>
                             </td>
 
-                            {/* Risk + Finding Tooltip */}
+                            {/* Risk + Findings Tooltip */}
                             <td
                               className="px-3 py-2"
                               onClick={(e) => {
@@ -906,93 +712,9 @@ export const MatrixView: React.FC<{
                               </td>
                             )}
 
-                            {matrix?.scope === 'project' && (
-                              <td
-                                className="px-3 py-2"
-                                onClick={(e) => e.stopPropagation()}
-                              >
-                                {row.kind === 'vault' ? (
-                                  <button
-                                    type="button"
-                                    disabled={projs.length === 0}
-                                    onClick={() => handleToggleGitExclude(row)}
-                                    className="font-mono text-[11px] px-2 py-0.5 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:bg-[var(--bg-raised)] disabled:opacity-40"
-                                  >
-                                    {isGitExcluded ? 'local-only' : 'committed'}
-                                  </button>
-                                ) : (
-                                  <span className="font-mono text-[11px] text-[var(--text-muted)]">—</span>
-                                )}
-                              </td>
-                            )}
-
-                            {/* Target Columns */}
+                            {/* Target Columns (Compact Version / Presence Dot) */}
                             {visibleTargets.map((t) => {
                               const cell = row.targetCells[t.def.id];
-                              if (row.kind === 'vault') {
-                                const proj = cell?.projection;
-                                const enabled = proj?.enabled ?? false;
-                                const isDrifted =
-                                  proj &&
-                                  (proj.drift_state === 'target_modified' ||
-                                    proj.drift_state === 'conflict');
-                                return (
-                                  <td
-                                    key={t.def.id}
-                                    onClick={(e) => e.stopPropagation()}
-                                    className="px-3 py-2 border-l border-[var(--border-hairline)]"
-                                  >
-                                    <div className="flex items-center justify-between gap-2">
-                                      <button
-                                        type="button"
-                                        role="switch"
-                                        aria-checked={enabled}
-                                        aria-label={`Toggle ${row.slug} on ${t.def.label}`}
-                                        disabled={busyKey === `${row.slug}:${t.def.id}`}
-                                        onClick={() => handleToggleTarget(row, t.def.id)}
-                                        className={`w-8 h-4 rounded-full p-0.5 transition-colors duration-150 ${
-                                          enabled
-                                            ? 'bg-[var(--accent-primary)]'
-                                            : 'bg-[var(--bg-raised)] border border-[var(--border-strong)]'
-                                        }`}
-                                      >
-                                        <span
-                                          className={`block w-3 h-3 rounded-full transition-transform duration-150 ${
-                                            enabled
-                                              ? 'translate-x-4 bg-[var(--accent-primary-text)]'
-                                              : 'translate-x-0 bg-[var(--text-muted)]'
-                                          }`}
-                                        />
-                                      </button>
-                                      {proj && (
-                                        <button
-                                          type="button"
-                                          onClick={() => isDrifted && openDriftDrawer(proj)}
-                                          title={
-                                            isDrifted
-                                              ? `Resolve drift (${proj.drift_state})`
-                                              : proj.drift_state
-                                          }
-                                          className={`inline-flex items-center gap-1 font-mono text-[11px] ${
-                                            isDrifted ? 'cursor-pointer underline' : 'cursor-default'
-                                          }`}
-                                        >
-                                          <StatusDot tone={driftTone(proj.drift_state)} />
-                                          {isDrifted && (
-                                            <span className="text-[var(--status-modified)]">diff</span>
-                                          )}
-                                        </button>
-                                      )}
-                                      {cell?.coLocatedLabel && (
-                                        <span className="font-mono text-[10px] px-1 py-0.5 rounded-[4px] border border-[var(--border-hairline)] text-[var(--text-muted)]">
-                                          {cell.coLocatedLabel}
-                                        </span>
-                                      )}
-                                    </div>
-                                  </td>
-                                );
-                              }
-
                               return (
                                 <td
                                   key={t.def.id}
@@ -1000,6 +722,7 @@ export const MatrixView: React.FC<{
                                 >
                                   {cell?.staticLabel ? (
                                     <span
+                                      title={cell.localPath}
                                       className={`font-mono text-[11px] px-1.5 py-0.5 rounded-[4px] border ${
                                         cell.staticTone === 'local'
                                           ? 'border-[var(--status-warn)] text-[var(--status-warn)]'
@@ -1027,249 +750,17 @@ export const MatrixView: React.FC<{
         </table>
       </div>
 
-      {/* Contextual Action Menu Anchored Above Clicked Skill Row */}
+      {/* Contextual Action Menu Anchored Directly to Clicked Row */}
       <SkillActionMenu
         anchor={menuAnchor}
-        targets={matrix?.targets ?? []}
         existingGroups={existingGroups}
         busyKey={busyKey}
         onClose={() => setMenuAnchor(null)}
         onReadSkill={onInspectSkill}
-        onAdoptLocal={(row) => handleAdoptOne(row)}
-        onResolveLocalConflict={(row) => {
-          setActiveConflictRow(row);
-          setConflictPickPath(row.localConflict?.instances[0]?.path ?? '');
-          conflictDialogRef.current?.showModal();
-        }}
-        onStagePlugin={handleStagePlugin}
-        onToggleTarget={handleToggleTarget}
-        onOpenDrift={(row, targetId) => {
-          const proj = row.targetCells[targetId]?.projection;
-          if (proj) openDriftDrawer(proj);
-        }}
-        onDeleteVaultSkill={handleDeleteVaultSkill}
+        onInspectQuarantine={handleInspectQuarantine}
         onAssignGroup={handleAssignGroup}
         onClearGroup={handleClearGroup}
       />
-
-      {/* Divergent Local Copy Resolver Modal */}
-      <dialog
-        ref={conflictDialogRef}
-        {...({ closedby: 'any' } as Record<string, string>)}
-        aria-labelledby="conflict-dialog-title"
-      >
-        <div className="w-[min(740px,92vw)] flex flex-col max-h-[85vh]">
-          <div className="flex items-center justify-between gap-3 px-5 py-3.5 border-b border-[var(--border-hairline)]">
-            <h2 id="conflict-dialog-title" className="text-[16px] font-medium m-0">
-              Resolve divergent local copies: {activeConflictRow?.slug}
-            </h2>
-            <button
-              type="button"
-              onClick={() => conflictDialogRef.current?.close()}
-              aria-label="Close conflict dialog"
-              className="p-1 rounded-[6px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-            >
-              <X size={16} strokeWidth={1.5} aria-hidden="true" />
-            </button>
-          </div>
-          <div className="p-5 overflow-y-auto flex-1 flex flex-col gap-3">
-            {activeConflictRow?.localConflict?.instances.map((inst) => (
-              <label key={inst.path} className="flex items-center gap-2 font-mono text-[12px]">
-                <input
-                  type="radio"
-                  name="conflict-pick"
-                  checked={conflictPickPath === inst.path}
-                  onChange={() => setConflictPickPath(inst.path)}
-                />
-                <span>
-                  {inst.target_label}: {inst.path} (~{inst.body_tokens_est} tok)
-                </span>
-              </label>
-            ))}
-            {activeConflictRow?.localConflict?.diffs[0] && (
-              <DiffViewer diff={activeConflictRow.localConflict.diffs[0]} />
-            )}
-          </div>
-          <div className="flex items-center justify-end gap-2 px-5 py-3 border-t border-[var(--border-hairline)] bg-[var(--bg-subtle)]">
-            <button
-              type="button"
-              onClick={() => conflictDialogRef.current?.close()}
-              className="h-8 px-3 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[13px]"
-            >
-              Cancel
-            </button>
-            <button
-              type="button"
-              disabled={!conflictPickPath}
-              onClick={() => {
-                if (activeConflictRow && conflictPickPath) {
-                  conflictDialogRef.current?.close();
-                  handleAdoptOne(activeConflictRow, conflictPickPath);
-                }
-              }}
-              className="h-8 px-3.5 rounded-[6px] bg-[var(--accent-primary)] text-[var(--accent-primary-text)] text-[13px] font-medium"
-            >
-              Adopt selected copy
-            </button>
-          </div>
-        </div>
-      </dialog>
-
-      {/* Drift Diff Native Modal Dialog */}
-      <dialog
-        ref={driftDialogRef}
-        {...({ closedby: 'any' } as Record<string, string>)}
-        aria-labelledby="drift-dialog-title"
-      >
-        <div className="w-[min(740px,92vw)] flex flex-col max-h-[85vh]">
-          <div className="flex items-center justify-between gap-3 px-5 py-3.5 border-b border-[var(--border-hairline)]">
-            <h2 id="drift-dialog-title" className="text-[16px] font-medium text-[var(--text-primary)] m-0">
-              Resolve target drift: {driftProj?.skill_slug} ({driftProj?.target_id})
-            </h2>
-            <button
-              type="button"
-              onClick={() => driftDialogRef.current?.close()}
-              aria-label="Close drift dialog"
-              className="p-1 rounded-[6px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-            >
-              <X size={16} strokeWidth={1.5} aria-hidden="true" />
-            </button>
-          </div>
-
-          <div className="p-5 overflow-y-auto flex-1">
-            <p className="text-[13px] text-[var(--text-secondary)] mt-0 mb-3">
-              State: <span className="font-mono text-[var(--text-primary)]">{driftProj?.drift_state}</span>.
-              Skilldeck never overwrites target edits automatically. Choose whether to promote target changes into your vault or revert the target back to the vault copy.
-            </p>
-            <DiffViewer diff={driftDiff} emptyText="Loading diff..." />
-          </div>
-
-          <div className="flex items-center justify-end gap-2 px-5 py-3 border-t border-[var(--border-hairline)] bg-[var(--bg-subtle)]">
-            <button
-              type="button"
-              autoFocus
-              onClick={() => driftDialogRef.current?.close()}
-              className="h-8 px-3 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[13px] text-[var(--text-primary)]"
-            >
-              Cancel
-            </button>
-            <button
-              type="button"
-              disabled={resolving}
-              onClick={() => handleResolveDrift('revert')}
-              className="h-8 px-3 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[13px] text-[var(--status-warn)] hover:bg-[var(--bg-raised)]"
-            >
-              Revert target (V → T)
-            </button>
-            <button
-              type="button"
-              disabled={resolving}
-              onClick={() => handleResolveDrift('promote')}
-              className="h-8 px-3.5 rounded-[6px] bg-[var(--accent-primary)] text-[var(--accent-primary-text)] text-[13px] font-medium"
-            >
-              Promote to vault (T → V)
-            </button>
-          </div>
-        </div>
-      </dialog>
-
-      {/* New Skill Native Modal Dialog */}
-      <dialog
-        ref={newDialogRef}
-        {...({ closedby: 'any' } as Record<string, string>)}
-        aria-labelledby="new-skill-title"
-      >
-        <form onSubmit={handleCreateSkill} className="w-[min(520px,92vw)] flex flex-col">
-          <div className="flex items-center justify-between gap-3 px-5 py-3.5 border-b border-[var(--border-hairline)]">
-            <h2 id="new-skill-title" className="text-[16px] font-medium text-[var(--text-primary)] m-0">
-              Create canonical skill
-            </h2>
-            <button
-              type="button"
-              onClick={() => newDialogRef.current?.close()}
-              aria-label="Close new skill dialog"
-              className="p-1 rounded-[6px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-            >
-              <X size={16} strokeWidth={1.5} aria-hidden="true" />
-            </button>
-          </div>
-
-          <div className="p-5 flex flex-col gap-4">
-            {createErr && (
-              <div role="alert" className="px-3 py-2 rounded-[6px] border border-[var(--status-danger)] text-[12px] text-[var(--status-danger)]">
-                {createErr}
-              </div>
-            )}
-
-            <div className="flex flex-col gap-1.5">
-              <label htmlFor="new-skill-slug" className="text-[13px] font-medium text-[var(--text-primary)]">
-                Slug
-              </label>
-              <input
-                id="new-skill-slug"
-                type="text"
-                required
-                autoFocus
-                value={newName}
-                onChange={(e) => setNewName(e.target.value)}
-                placeholder="my-skill"
-                className="h-9 px-3 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] font-mono text-[13px] text-[var(--text-primary)]"
-              />
-            </div>
-
-            <div className="flex flex-col gap-1.5">
-              <label htmlFor="new-skill-desc" className="text-[13px] font-medium text-[var(--text-primary)]">
-                Description
-              </label>
-              <textarea
-                id="new-skill-desc"
-                required
-                rows={3}
-                value={newDesc}
-                onChange={(e) => setNewDesc(e.target.value)}
-                placeholder="When the agent should invoke this skill"
-                className="p-3 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[13px] text-[var(--text-primary)]"
-              />
-            </div>
-
-            <div className="flex items-center gap-5 text-[13px] text-[var(--text-secondary)]">
-              <label className="inline-flex items-center gap-2">
-                <input
-                  type="checkbox"
-                  checked={newScripts}
-                  onChange={(e) => setNewScripts(e.target.checked)}
-                />
-                <span>Include scripts/</span>
-              </label>
-              <label className="inline-flex items-center gap-2">
-                <input
-                  type="checkbox"
-                  checked={newRefs}
-                  onChange={(e) => setNewRefs(e.target.checked)}
-                />
-                <span>Include references/</span>
-              </label>
-            </div>
-          </div>
-
-          <div className="flex items-center justify-end gap-2 px-5 py-3 border-t border-[var(--border-hairline)] bg-[var(--bg-subtle)]">
-            <button
-              type="button"
-              onClick={() => newDialogRef.current?.close()}
-              className="h-8 px-3 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[13px] text-[var(--text-primary)]"
-            >
-              Cancel
-            </button>
-            <button
-              type="submit"
-              disabled={creating}
-              className="h-8 px-3.5 rounded-[6px] bg-[var(--accent-primary)] text-[var(--accent-primary-text)] text-[13px] font-medium"
-            >
-              {creating ? 'Creating...' : 'Create skill'}
-            </button>
-          </div>
-        </form>
-      </dialog>
     </section>
   );
 };

@@ -7,30 +7,29 @@ import { AppShell } from './components/AppShell';
 import { InspectorView, type InspectTarget } from './views/InspectorView';
 import { MatrixView } from './views/MatrixView';
 import { QuarantineView } from './views/QuarantineView';
-import { WorkspacesView } from './views/WorkspacesView';
+import { SecurityView } from './views/SecurityView';
 
-function parseRoute(): { target: InspectTarget | null; anchor: string | null } {
-  const path = window.location.pathname;
-  if (path.startsWith('/skills/')) {
-    const slug = decodeURIComponent(path.slice('/skills/'.length));
-    if (slug) return { target: { kind: 'vault', slug }, anchor: null };
+function parseRoute(): { anchor: string | null } {
+  const hash = window.location.hash.replace(/^#/, '');
+  if (hash === 'section-inventory' || hash === 'section-security' || hash === 'section-quarantine') {
+    return { anchor: hash };
   }
-  if (path === '/quarantine') return { target: null, anchor: 'section-quarantine' };
-  if (path === '/workspaces') return { target: null, anchor: 'section-workspaces' };
-  return { target: null, anchor: null };
+  const path = window.location.pathname;
+  if (path === '/security') return { anchor: 'section-security' };
+  if (path === '/quarantine') return { anchor: 'section-quarantine' };
+  return { anchor: null };
 }
 
 export const App: React.FC = () => {
   const initialRoute = parseRoute();
-  const [inspectTarget, setInspectTarget] = useState<InspectTarget | null>(initialRoute.target);
+  const [inspectTarget, setInspectTarget] = useState<InspectTarget | null>(null);
   const [scope, setScope] = useState<'global' | 'project'>('global');
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
 
-  // Instant 0ms hydrate from localStorage cache before network responds
   const [workbench, setWorkbench] = useState<WorkbenchSnapshot | null>(() =>
     loadCachedWorkbench('global', null),
   );
-  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [busyAction] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
   const inspectorDialogRef = useRef<HTMLDialogElement | null>(null);
@@ -59,7 +58,7 @@ export const App: React.FC = () => {
               ...snap,
               cached_at: prev.cached_at,
               from_cache: true,
-              adopt_scan: prev.adopt_scan,
+              independent: prev.independent,
               plugins: prev.plugins,
             }
           : snap;
@@ -124,49 +123,32 @@ export const App: React.FC = () => {
   const openSkillInspector = useCallback(
     (
       row: UnifiedSkillRow,
-      _editMode?: boolean,
-      pathOverride?: { path: string; originLabel?: string },
+      copyOverride?: {
+        path: string;
+        originLabel?: string;
+        initialTab?: 'preview' | 'copies' | 'manifest' | 'security';
+      },
     ) => {
-      if (pathOverride) {
-        setInspectTarget({
-          kind: 'path',
-          path: pathOverride.path,
-          slug: row.slug,
-          originLabel: pathOverride.originLabel ?? row.originLabel,
-          creator: row.creator,
-        });
-      } else if (row.kind === 'vault') {
-        setInspectTarget({ kind: 'vault', slug: row.slug });
-        window.history.pushState({}, '', `/skills/${encodeURIComponent(row.slug)}`);
-      } else if (row.primaryPath) {
-        setInspectTarget({
-          kind: 'path',
-          path: row.primaryPath,
-          slug: row.slug,
-          originLabel: row.originLabel,
-          creator: row.creator,
-        });
-      } else {
+      const targetPath = copyOverride?.path ?? row.primaryPath;
+      if (!targetPath) {
         notify(`No readable folder path for ${row.slug}`);
+        return;
       }
+      setInspectTarget({
+        path: targetPath,
+        slug: row.slug,
+        originLabel: copyOverride?.originLabel ?? row.originLabel,
+        creator: row.creator,
+        initialTab: copyOverride?.initialTab ?? 'preview',
+        copies: row.copies,
+        bundles: row.pluginBundles,
+      });
     },
     [notify],
   );
 
   const closeSkillInspector = useCallback(() => {
     setInspectTarget(null);
-    if (window.location.pathname.startsWith('/skills/')) {
-      window.history.pushState({}, '', '/');
-    }
-  }, []);
-
-  useEffect(() => {
-    const onPop = () => {
-      const r = parseRoute();
-      setInspectTarget(r.target);
-    };
-    window.addEventListener('popstate', onPop);
-    return () => window.removeEventListener('popstate', onPop);
   }, []);
 
   useEffect(() => {
@@ -215,38 +197,35 @@ export const App: React.FC = () => {
     }
   }, [scope, selectedProjectId, scheduleCachePoll, notify]);
 
-  const handleCheckUpdates = useCallback(async () => {
-    setBusyAction('updates');
-    try {
-      const updates = await api.checkUpdates();
-      await loadWorkbench(true);
-      if (updates.length > 0) {
-        notify(`Staged ${updates.length} upstream update(s) in quarantine`);
-        document.getElementById('section-quarantine')?.scrollIntoView({ behavior: 'smooth' });
-      } else {
-        notify('All tracked Git skills are up to date');
+  const handleAddProject = useCallback(
+    async (path: string) => {
+      try {
+        const proj = await api.createProject(path);
+        await loadWorkbench(true);
+        notify(`Registered project ${proj.name}`);
+      } catch (err) {
+        notify(err instanceof Error ? err.message : 'Failed to register project');
       }
-    } catch (err) {
-      notify(err instanceof Error ? err.message : 'Update check failed');
-    } finally {
-      setBusyAction(null);
-    }
-  }, [loadWorkbench, notify]);
+    },
+    [loadWorkbench, notify],
+  );
 
-  const handleSyncPending = useCallback(async () => {
-    setBusyAction('sync');
-    try {
-      const sum = await api.sync({ scope, project_id: selectedProjectId });
-      await loadWorkbench(true);
-      notify(
-        `Sync complete: ${sum.pushed} pushed, ${sum.removed} removed, ${sum.blocked_conflicts.length} blocked`,
-      );
-    } catch (err) {
-      notify(err instanceof Error ? err.message : 'Sync failed');
-    } finally {
-      setBusyAction(null);
-    }
-  }, [scope, selectedProjectId, loadWorkbench, notify]);
+  const handleDeleteProject = useCallback(
+    async (id: string) => {
+      try {
+        await api.deleteProject(id);
+        if (selectedProjectId === id) {
+          setScope('global');
+          setSelectedProjectId(null);
+        }
+        await loadWorkbench(true);
+        notify('Removed project');
+      } catch (err) {
+        notify(err instanceof Error ? err.message : 'Failed to remove project');
+      }
+    },
+    [selectedProjectId, loadWorkbench, notify],
+  );
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -263,12 +242,19 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('keydown', onKey);
   }, [handleBackgroundRefresh]);
 
-  const totalSkillsCount = useMemo(() => normalizeWorkbenchRows(workbench).length, [workbench]);
+  const normalizedRows = useMemo(() => normalizeWorkbenchRows(workbench), [workbench]);
+  const totalSkillsCount = normalizedRows.length;
+  const securityIssueCount = useMemo(
+    () => normalizedRows.filter((r) => r.riskGrade !== 'clean' && r.riskGrade !== 'low').length,
+    [normalizedRows],
+  );
 
   return (
     <AppShell
       health={workbench?.health ?? null}
       totalSkillsCount={totalSkillsCount}
+      securityIssueCount={securityIssueCount}
+      toolVersions={workbench?.tool_versions ?? []}
       projects={workbench?.projects ?? []}
       scope={scope}
       selectedProjectId={selectedProjectId}
@@ -276,18 +262,16 @@ export const App: React.FC = () => {
         setScope(nextScope);
         setSelectedProjectId(projId);
       }}
-      pendingCount={workbench?.matrix.pending_count ?? 0}
-      conflictCount={workbench?.matrix.conflict_count ?? 0}
+      onAddProject={handleAddProject}
+      onDeleteProject={handleDeleteProject}
       cachedAt={workbench?.cached_at ?? null}
       fromCache={workbench?.from_cache ?? false}
       backgroundRefreshing={workbench?.refreshing ?? false}
       busyAction={busyAction}
       onRefresh={handleBackgroundRefresh}
-      onCheckUpdates={handleCheckUpdates}
-      onSyncPending={handleSyncPending}
       statusMessage={statusMessage}
     >
-      <div className="flex flex-col gap-8 pb-12">
+      <div className="flex flex-col gap-10 pb-12">
         <MatrixView
           workbench={workbench}
           onRefresh={() => loadWorkbench(true)}
@@ -299,29 +283,27 @@ export const App: React.FC = () => {
           onNotify={notify}
         />
 
-        <QuarantineView
-          items={workbench?.quarantine ?? []}
-          targets={workbench?.matrix.targets ?? []}
+        <SecurityView
+          workbench={workbench}
+          onInspectRow={(row) =>
+            openSkillInspector(row, {
+              path: row.primaryPath ?? '',
+              initialTab: 'security',
+            })
+          }
           onRefreshAll={() => loadWorkbench(true)}
           onNotify={notify}
         />
 
-        <WorkspacesView
-          projects={workbench?.projects ?? []}
-          profiles={workbench?.profiles ?? []}
-          targets={workbench?.matrix.targets ?? []}
-          skills={workbench?.matrix.rows.map((r) => r.skill) ?? []}
+        <QuarantineView
+          items={workbench?.quarantine ?? []}
+          llmConfig={workbench?.llm_config ?? null}
           onRefreshAll={() => loadWorkbench(true)}
-          onSelectProjectScope={(pid) => {
-            setScope('project');
-            setSelectedProjectId(pid);
-            document.getElementById('section-matrix')?.scrollIntoView({ behavior: 'smooth' });
-          }}
           onNotify={notify}
         />
       </div>
 
-      {/* Light-Dismiss Top-Layer Skill Reader / Inspector Modal */}
+      {/* Light-Dismiss Top-Layer Read-Only Inspector Drawer */}
       <dialog
         ref={inspectorDialogRef}
         className="inspector-dialog overflow-auto"
@@ -332,7 +314,9 @@ export const App: React.FC = () => {
           <InspectorView
             target={inspectTarget}
             onBack={() => inspectorDialogRef.current?.close()}
-            onRefreshMatrix={() => loadWorkbench(true)}
+            onJumpToSecurity={() => {
+              document.getElementById('section-security')?.scrollIntoView({ behavior: 'smooth' });
+            }}
             onNotify={notify}
           />
         )}
