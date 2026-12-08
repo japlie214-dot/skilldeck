@@ -1779,6 +1779,7 @@ dependencies = [
  "axum",
  "axum-frontend",
  "open",
+ "reqwest",
  "rust-embed",
  "serde",
  "serde_json",

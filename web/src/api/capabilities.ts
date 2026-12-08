@@ -2,7 +2,52 @@
 // "what can each of my agents do right now?" from evidence already on disk:
 // a skill folder counts for every agent that reads it; plugins and MCP servers for their runtime.
 import type { UnifiedSkillRow, UnifiedTargetCell } from './grouping.ts';
-import type { TargetInfo } from './types.ts';
+import type { McpDiscoveryResult, McpServerEntry, McpUpdateStatus, McpUpdatesResult, TargetInfo } from './types.ts';
+
+/** Puts each registration's update-check status on its entry; the installed version becomes its version. */
+export function withMcpStatus(mcp: McpDiscoveryResult | null, updates: McpUpdatesResult | null): McpDiscoveryResult | null {
+  if (!mcp || !updates) return mcp;
+  const key = (r: { runtime: string; name: string; scope: string }) => `${r.runtime}\u0000${r.name}\u0000${r.scope}`;
+  const byKey = new Map(updates.servers.map((s) => [key(s), s]));
+  return {
+    ...mcp,
+    servers: mcp.servers.map((e) => {
+      const status = byKey.get(key(e));
+      return status ? { ...e, status, version: status.installed_version ?? e.version } : e;
+    }),
+  };
+}
+
+/** True when uvx / npx fetch the newest release on every start (nothing pinned). */
+function selfUpdating(s: McpUpdateStatus): boolean {
+  return (s.installer === 'uvx' || s.installer === 'npx') && !s.installed_version;
+}
+
+/** What an MCP cell says: won't start, its version, "latest" for uvx/npx, else the transport. */
+export function mcpCell(e: McpServerEntry): UnifiedTargetCell {
+  const launch = e.command ? [e.command, ...e.args].join(' ') : (e.url ?? '');
+  const s = e.status;
+  if (!e.enabled) return { staticLabel: 'disabled', staticTone: 'disabled', versionTag: e.version, localPath: launch };
+  if (s?.installer === 'orphan') {
+    // No installer owns the file, so Skilldeck doesn't run it; it's flagged instead.
+    return { staticLabel: 'orphaned', staticTone: 'broken', versionTag: e.version, localPath: launch, note: s.note ?? undefined };
+  }
+  if (s?.health === 'fails') {
+    return {
+      staticLabel: "won't start",
+      staticTone: 'broken',
+      versionTag: e.version,
+      localPath: launch,
+      note: s.health_detail ?? undefined,
+    };
+  }
+  const label = e.version ? `v${e.version}` : s && selfUpdating(s) ? 'latest' : e.transport;
+  const note =
+    s?.update_available && s.latest_version
+      ? `${s.latest_version} is out.`
+      : (s?.note ?? undefined);
+  return { staticLabel: label, staticTone: 'plugin', versionTag: e.version, localPath: launch, note };
+}
 
 export interface AgentDef {
   id: string;
@@ -89,6 +134,7 @@ const TONE_RANK: Record<UnifiedTargetCell['staticTone'], number> = {
   plugin: 1,
   builtin: 2,
   disabled: 3,
+  broken: 4,
 };
 
 function putCell(cells: Record<string, AgentCell>, agentId: string, cell: UnifiedTargetCell, via?: string) {
@@ -114,12 +160,7 @@ export function agentCellsForRow(row: UnifiedSkillRow, targets: TargetInfo[]): R
   const cells: Record<string, AgentCell> = {};
   if (row.mcpEntries) {
     for (const e of row.mcpEntries) {
-      putCell(cells, agentIdOf(e.runtime), {
-        staticLabel: !e.enabled ? 'disabled' : e.version ? `v${e.version}` : e.transport,
-        staticTone: e.enabled ? 'plugin' : 'disabled',
-        versionTag: e.version,
-        localPath: e.command ? [e.command, ...e.args].join(' ') : (e.url ?? ''),
-      });
+      putCell(cells, agentIdOf(e.runtime), mcpCell(e));
     }
     return cells;
   }

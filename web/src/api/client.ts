@@ -10,6 +10,8 @@ import type {
   MarketplaceUpdatesResult,
   PathInspectResponse,
   McpDiscoveryResult,
+  McpUpdatesResult,
+  CliExecutionResult,
   PluginDiscoveryResult,
   ProjectSummary,
   QuarantineCompatibleResponse,
@@ -121,6 +123,10 @@ export const api = {
 
   plugins: () => request<PluginDiscoveryResult>('GET', '/api/v1/plugins'),
   mcpServers: () => request<McpDiscoveryResult>('GET', '/api/v1/mcp-servers'),
+  mcpUpdates: (force = false) =>
+    request<McpUpdatesResult>('GET', `/api/v1/mcp-servers/updates${force ? '?force=true' : ''}`),
+  updateMcpServer: (payload: { runtime: string; name: string; scope: string }) =>
+    request<CliExecutionResult[]>('POST', '/api/v1/mcp-servers/update', payload),
   setSkillGroup: (item_key: string, group_name: string, color_key?: string | null) =>
     request<SkillGroupRecord>('PUT', '/api/v1/groups', {
       item_key,

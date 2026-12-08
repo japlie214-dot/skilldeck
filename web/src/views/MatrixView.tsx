@@ -24,6 +24,7 @@ import {
   agentFolders,
   agentHomeTarget,
   detectAgents,
+  withMcpStatus,
   type AgentCell,
 } from '../api/capabilities';
 import {
@@ -39,6 +40,8 @@ import {
 import type {
   CliExecutionResult,
   McpDiscoveryResult,
+  McpServerEntry,
+  McpUpdatesResult,
   MarketplaceUpdatesResult,
   WorkbenchSnapshot,
 } from '../api/types';
@@ -53,6 +56,7 @@ type OriginFilter = 'all' | 'local' | 'plugins' | 'mcp' | 'updates' | 'diffs' | 
 export const MatrixView: React.FC<{
   workbench: WorkbenchSnapshot | null;
   mcp: McpDiscoveryResult | null;
+  mcpUpdates: McpUpdatesResult | null;
   updates: MarketplaceUpdatesResult | null;
   checkingUpdates: boolean;
   onCheckUpdates: (force: boolean) => Promise<void>;
@@ -70,6 +74,7 @@ export const MatrixView: React.FC<{
 }> = ({
   workbench,
   mcp,
+  mcpUpdates,
   updates,
   checkingUpdates,
   onCheckUpdates,
@@ -120,6 +125,26 @@ export const MatrixView: React.FC<{
     }
   };
 
+  // MCP servers update through their installer's own command (pip, uv, npm), found on disk.
+  const runMcpUpdate = async (e: McpServerEntry) => {
+    const what = `${e.name} for ${e.runtime_label}`;
+    setUpdatingKey(`mcp:${e.runtime}:${e.name}`);
+    try {
+      const results = await api.updateMcpServer({ runtime: e.runtime, name: e.name, scope: e.scope });
+      setCliResults(results);
+      onNotify(
+        results.every((r) => r.success)
+          ? `Updated ${what}.`
+          : `Updating ${what} failed. The command output is above the table.`,
+      );
+      await onCheckUpdates(true);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : `Couldn't update ${what}.`);
+    } finally {
+      setUpdatingKey(null);
+    }
+  };
+
   const updateWholeMarketplace = async (name: string) => {
     const m = marketplaceStatus(updates, name);
     if (!m) return;
@@ -131,9 +156,15 @@ export const MatrixView: React.FC<{
   const searchRef = useRef<HTMLInputElement | null>(null);
 
   const allRows = useMemo(
-    () => [...normalizeWorkbenchRows(workbench), ...mcpToUnifiedRows(mcp, workbench?.groups ?? [])],
-    [workbench, mcp],
+    () => [
+      ...normalizeWorkbenchRows(workbench),
+      ...mcpToUnifiedRows(withMcpStatus(mcp, mcpUpdates), workbench?.groups ?? []),
+    ],
+    [workbench, mcp, mcpUpdates],
   );
+  const hasUpdate = (r: UnifiedSkillRow) =>
+    (r.mcpEntries?.some((e) => e.status?.update_available === true) ?? false) ||
+    rowUpdates(r, updates).some((u) => u.plugin.update_available);
 
   const counts = useMemo(() => {
     let local = 0;
@@ -146,7 +177,7 @@ export const MatrixView: React.FC<{
       if (r.origins.includes('local')) local += 1;
       if (r.origins.some((o) => o === 'plugin' || o === 'builtin')) plugins += 1;
       if (r.kind === 'mcp') mcpServers += 1;
-      if (rowUpdates(r, updates).some((u) => u.plugin.update_available)) withUpdates += 1;
+      if (hasUpdate(r)) withUpdates += 1;
       if (r.hasVersionDrift || r.hasHashDivergence) diffs += 1;
       if (r.riskGrade !== 'clean' && r.riskGrade !== 'low') risks += 1;
     }
@@ -195,7 +226,7 @@ export const MatrixView: React.FC<{
         return row.origins.some((o) => o === 'plugin' || o === 'builtin');
       }
       if (filter === 'mcp') return row.kind === 'mcp';
-      if (filter === 'updates') return rowUpdates(row, updates).some((u) => u.plugin.update_available);
+      if (filter === 'updates') return hasUpdate(row);
       if (filter === 'diffs') return row.hasVersionDrift || row.hasHashDivergence;
       if (filter === 'risks') return row.riskGrade !== 'clean' && row.riskGrade !== 'low';
       return true;
@@ -413,14 +444,14 @@ export const MatrixView: React.FC<{
 
           <span
             className="inline-flex items-center gap-1.5 text-[12px] text-[var(--text-muted)]"
-            title="Skilldeck asks each marketplace's remote for new commits at most once a day. Comparing installed plugins with the local catalog happens on every refresh."
+            title="At most once a day Skilldeck asks each marketplace's remote for new commits and PyPI / npm for new MCP server releases, and runs each MCP server's program once with --version to see that it starts. Comparing installed plugins with the local catalog happens on every refresh."
           >
             <span>
               {checkingUpdates
-                ? 'Checking marketplaces…'
+                ? 'Checking for updates…'
                 : updates?.remote_checked_at
-                  ? `Marketplaces checked ${checkedAgo(updates.remote_checked_at)}`
-                  : 'Marketplaces not checked yet'}
+                  ? `Updates checked ${checkedAgo(updates.remote_checked_at)}`
+                  : 'Updates not checked yet'}
             </span>
             <button
               type="button"
@@ -831,6 +862,18 @@ export const MatrixView: React.FC<{
                                   </span>
                                 )}
                                 {(() => {
+                                  const st = row.mcpEntries?.map((e) => e.status).find((s) => s?.update_available === true);
+                                  if (!st) return null;
+                                  return (
+                                    <span
+                                      title={`${st.package ?? row.slug}: installed ${st.installed_version ?? 'unknown'}, ${st.latest_version ?? 'a newer version'} is out. Click the row to update.`}
+                                      className="font-mono text-[10px] px-1.5 py-0.5 rounded-[4px] border border-[var(--status-synced)] text-[var(--status-synced)] shrink-0"
+                                    >
+                                      Update available
+                                    </span>
+                                  );
+                                })()}
+                                {(() => {
                                   const ups = rowUpdates(row, updates).filter((u) => u.plugin.update_available);
                                   if (ups.length === 0) return null;
                                   const u = ups[0];
@@ -958,12 +1001,17 @@ export const MatrixView: React.FC<{
                                       title={
                                         cell.via
                                           ? `${a.label} gets this through its ${cell.via}, which runs Claude Code on the same ~/.claude install: ${cell.localPath ?? ''}`
-                                          : cell.count > 1
-                                            ? `${cell.count} copies for ${a.label}. First: ${cell.localPath ?? ''}`
-                                            : cell.localPath
+                                          : [
+                                              cell.count > 1
+                                                ? `${cell.count} copies for ${a.label}. First: ${cell.localPath ?? ''}`
+                                                : cell.localPath,
+                                              cell.note,
+                                            ]
+                                              .filter(Boolean)
+                                              .join(String.fromCharCode(10))
                                       }
                                       className={`font-mono text-[11px] px-1.5 py-0.5 rounded-[4px] border whitespace-nowrap ${
-                                        cell.staticTone === 'local'
+                                        cell.staticTone === 'local' || cell.staticTone === 'broken'
                                           ? 'border-[var(--status-warn)] text-[var(--status-warn)]'
                                           : cell.staticTone === 'plugin'
                                             ? 'border-[var(--status-synced)] text-[var(--status-synced)]'
@@ -1006,6 +1054,7 @@ export const MatrixView: React.FC<{
         onClearGroup={handleClearGroup}
         updates={menuAnchor ? rowUpdates(menuAnchor.row, updates) : []}
         updatingKey={updatingKey}
+        onUpdateMcp={(e) => void runMcpUpdate(e)}
         onUpdatePlugin={(u: RowUpdate) =>
           void runUpdate(u.marketplace.harness_id, u.marketplace.name, u.plugin.plugin_id, u.plugin.scope)
         }

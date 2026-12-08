@@ -7,6 +7,7 @@ import {
   agentHomeTarget,
   agentIdOf,
   detectAgents,
+  withMcpStatus,
 } from '../src/api/capabilities.ts';
 import { groupUnifiedRows, mcpToUnifiedRows, normalizeWorkbenchRows } from '../src/api/grouping.ts';
 import {
@@ -423,4 +424,53 @@ test('a scanned source is described by what it is, and MCP add is offered only w
   assert.equal(mcpAddSupport('codex').ok, true);
   assert.equal(mcpAddSupport('antigravity-cli').ok, false);
   assert.equal(mcpAddSupport('cursor').ok, false);
+});
+
+test("MCP cells show the installed version, won't start, or latest for uvx/npx", () => {
+  const base = {
+    runtime_label: 'x', scope: 'user', project_path: null, transport: 'stdio', url: null,
+    env_keys: [], header_keys: [], enabled: true, command_found: true, version: null, source_file: 'c.json',
+  };
+  const mcp = {
+    servers: [
+      { ...base, runtime: 'claude-code', name: 'browser-use', command: 'C:/py/Scripts/browser-use.exe', args: ['--cli-mcp'] },
+      { ...base, runtime: 'claude-desktop', name: 'browser-use', command: 'C:/u/.local/bin/browser-use.exe', args: ['--cli-mcp'] },
+      { ...base, runtime: 'codex', name: 'browser-use', command: 'C:/old/Scripts/browser-use.exe', args: ['--cli-mcp'] },
+      { ...base, runtime: 'claude-code', name: 'fetch', command: 'uvx', args: ['mcp-server-fetch'] },
+      { ...base, runtime: 'codex', name: 'calc', command: 'node', args: ['server.mjs'] },
+    ],
+    scanned_sources: [],
+    warnings: [],
+  };
+  const st = (runtime: string, name: string, over: Record<string, unknown>) => ({
+    runtime, name, scope: 'user', installer: 'pip', package: null, installed_version: null, latest_version: null,
+    update_available: null, health: 'not_checked', health_detail: null, upgrade_command: null, note: null, ...over,
+  });
+  const updates = {
+    servers: [
+      st('claude-code', 'browser-use', { installed_version: '1.0.9', latest_version: '1.1.0', update_available: true, health: 'starts', upgrade_command: 'python -m pip install --upgrade browser-use' }),
+      st('claude-desktop', 'browser-use', { installer: 'orphan', note: 'browser-use.exe is in a tool folder, but no uv tool lists it any more.' }),
+      st('codex', 'browser-use', { installed_version: '0.8', health: 'fails', health_detail: "ModuleNotFoundError: No module named 'pkg_resources'" }),
+      st('claude-code', 'fetch', { installer: 'uvx', update_available: false }),
+      st('codex', 'calc', { installer: 'script', note: "Runs server.mjs with node; there's no package to check." }),
+    ],
+    checked_at: null, checked_now: true, warnings: [],
+  };
+  const rows = mcpToUnifiedRows(withMcpStatus(mcp, updates));
+  const bu = rows.find((r) => r.slug === 'browser-use')!;
+  const cells = agentCellsForRow(bu, []);
+  assert.equal(cells['claude-code'].staticLabel, 'v1.0.9');
+  assert.equal(cells['claude-code'].note, '1.1.0 is out.');
+  assert.equal(cells['claude-desktop'].staticLabel, 'orphaned');
+  assert.equal(cells['claude-desktop'].staticTone, 'broken');
+  assert.match(cells['claude-desktop'].note ?? '', /no uv tool lists it/);
+  assert.equal(cells['codex'].staticLabel, "won't start");
+  assert.equal(cells['codex'].staticTone, 'broken');
+  assert.match(cells['codex'].note ?? '', /pkg_resources/);
+  assert.equal(bu.hasHashDivergence, true, 'different binaries still show Launch differs');
+  assert.equal(agentCellsForRow(rows.find((r) => r.slug === 'fetch')!, [])['claude-code'].staticLabel, 'latest');
+  const calc = agentCellsForRow(rows.find((r) => r.slug === 'calc')!, [])['codex'];
+  assert.equal(calc.staticLabel, 'stdio', 'no version is invented for a script');
+  // Without an update check, nothing changes.
+  assert.equal(withMcpStatus(mcp, null), mcp);
 });

@@ -40,6 +40,10 @@ use skilldeck_sync::{
     MarketplaceUpdatesResult, UpdateCheck, build_marketplace_add_command,
     check_marketplace_updates, ls_remote_head, marketplace_add_support,
 };
+use skilldeck_sync::{
+    CliExecutionResult, InstallerRoots, McpUpdateCheck, McpUpdatesResult, build_mcp_upgrade_command,
+    check_mcp_updates, fetch_latest_version, probe_entry_point,
+};
 
 use crate::state::{ApiEnvelope, ApiError, AppState, ok_json, run_blocking, workbench_cache_key};
 
@@ -102,6 +106,8 @@ pub fn api_router() -> Router<AppState> {
         )
         .route("/api/v1/plugins", get(list_plugins))
         .route("/api/v1/mcp-servers", get(list_mcp_servers))
+        .route("/api/v1/mcp-servers/updates", get(get_mcp_updates))
+        .route("/api/v1/mcp-servers/update", post(post_mcp_update))
         .route("/api/v1/marketplaces/updates", get(get_marketplace_updates))
         .route("/api/v1/activity", get(list_activity))
 }
@@ -1481,6 +1487,71 @@ async fn list_plugins(
 async fn list_mcp_servers() -> Result<Json<ApiEnvelope<McpDiscoveryResult>>, ApiError> {
     let res = run_blocking(|| Ok(scan_mcp_servers())).await?;
     Ok(ok_json(res))
+}
+
+/// Version, health and update status for each MCP registration. PyPI / npm are asked at most
+/// once a day unless `force`; entry points are run with `--version` once a day, and again
+/// as soon as the program file changes.
+async fn get_mcp_updates(
+    State(state): State<AppState>,
+    Query(q): Query<MarketplaceUpdatesQuery>,
+) -> Result<Json<ApiEnvelope<McpUpdatesResult>>, ApiError> {
+    let cache_path = state.home.join("mcp-updates.json");
+    let handle = tokio::runtime::Handle::current();
+    let res = run_blocking(move || {
+        let servers = scan_mcp_servers().servers;
+        let roots = InstallerRoots::detect();
+        let client = reqwest::Client::builder()
+            .user_agent("skilldeck")
+            .build()
+            .map_err(|e| SkillError::NetworkOrGit(e.to_string()))?;
+        let latest = |reg: &str, pkg: &str| handle.block_on(fetch_latest_version(&client, reg, pkg));
+        Ok(check_mcp_updates(
+            &McpUpdateCheck {
+                servers: &servers,
+                roots: &roots,
+                cache_path: &cache_path,
+                now: time::OffsetDateTime::now_utc(),
+                force: q.force,
+            },
+            &latest,
+            &probe_entry_point,
+        ))
+    })
+    .await?;
+    Ok(ok_json(res))
+}
+
+#[derive(Deserialize)]
+struct McpUpdateReq {
+    runtime: String,
+    name: String,
+    #[serde(default)]
+    scope: Option<String>,
+}
+
+/// Runs the installer's own upgrade command for one registration. The command comes from what
+/// Skilldeck finds on disk for that registration, never from the request.
+async fn post_mcp_update(
+    State(state): State<AppState>,
+    Json(req): Json<McpUpdateReq>,
+) -> Result<Json<ApiEnvelope<Vec<CliExecutionResult>>>, ApiError> {
+    let _guard = state.sync_lock.lock().await;
+    let spec = run_blocking(move || {
+        let entry = scan_mcp_servers()
+            .servers
+            .into_iter()
+            .find(|e| {
+                e.runtime == req.runtime
+                    && e.name == req.name
+                    && req.scope.as_deref().is_none_or(|s| s == e.scope)
+            })
+            .ok_or_else(|| SkillError::NotFound(format!("MCP server {} for {}", req.name, req.runtime)))?;
+        build_mcp_upgrade_command(&entry, &InstallerRoots::detect())
+    })
+    .await?;
+    let results = run_cli_specs(&[spec]).await?;
+    Ok(ok_json(results))
 }
 
 #[derive(Deserialize)]

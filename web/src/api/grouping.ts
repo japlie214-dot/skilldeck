@@ -131,9 +131,11 @@ export function pickMostContrastingColor(usedHexColors: string[]): string {
 
 export interface UnifiedTargetCell {
   staticLabel: string;
-  staticTone: 'local' | 'plugin' | 'disabled' | 'builtin';
+  staticTone: 'local' | 'plugin' | 'disabled' | 'builtin' | 'broken';
   versionTag?: string | null;
   localPath?: string;
+  /** Extra line for the cell's tooltip (e.g. why a server won't start). */
+  note?: string;
 }
 
 export interface SkillSourceCopy {

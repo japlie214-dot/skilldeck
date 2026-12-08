@@ -263,7 +263,7 @@ pub fn enforce_quarantine_verdict_gate(verdict: &str, confirm_caution: bool) -> 
     }
 }
 
-fn format_display_command(program: &Path, args: &[String]) -> String {
+pub fn format_display_command(program: &Path, args: &[String]) -> String {
     let exe_name = program
         .file_name()
         .map(|n| n.to_string_lossy().to_string())

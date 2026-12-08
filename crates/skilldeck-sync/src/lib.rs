@@ -9,6 +9,7 @@ pub mod marketplace;
 pub mod marketplace_updates;
 pub mod mcp;
 pub mod mcp_install;
+pub mod mcp_updates;
 pub mod pipeline;
 pub mod plugins;
 pub mod tools;
@@ -47,6 +48,10 @@ pub use marketplace::{
     sync_marketplaces_from_disk,
 };
 pub use mcp_install::{McpProposal, build_mcp_add_command, mcp_add_support, mcp_proposal};
+pub use mcp_updates::{
+    InstallerRoots, McpUpdateCheck, McpUpdateStatus, McpUpdatesResult, build_mcp_upgrade_command,
+    check_mcp_updates, fetch_latest_version, probe_entry_point,
+};
 pub use marketplace_updates::{
     MarketplaceUpdateStatus, MarketplaceUpdatesResult, PluginUpdateStatus, UpdateCheck,
     check_marketplace_updates, ls_remote_head,

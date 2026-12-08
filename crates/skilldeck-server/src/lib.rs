@@ -1224,4 +1224,50 @@ mod tests {
             .unwrap();
         assert_eq!(none.status(), StatusCode::BAD_REQUEST);
     }
+
+    #[tokio::test]
+    async fn mcp_update_runs_only_what_skilldeck_found_on_disk() {
+        let tmp = tempdir().unwrap();
+        let layout = VaultLayout::from_home(tmp.path().join("vault")).unwrap();
+        layout.ensure_dirs().unwrap();
+        let db = VaultDb::open(&layout.vault_db()).unwrap();
+        let app = build_router(AppState {
+            home: layout.home.clone(),
+            layout: layout.clone(),
+            db: Arc::new(Mutex::new(db)),
+            sync_lock: Arc::new(tokio::sync::Mutex::new(())),
+            workbench_cache: Arc::new(Mutex::new(WorkbenchCacheStore::default())),
+            bound_port: 3847,
+        });
+        let post = |body: &'static str, ui: bool| {
+            let mut b = Request::builder()
+                .method("POST")
+                .uri("/api/v1/mcp-servers/update")
+                .header(header::HOST, "127.0.0.1:3847")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ORIGIN, "http://127.0.0.1:3847");
+            if ui {
+                b = b.header("x-skilldeck-client", "ui");
+            }
+            b.body(Body::from(body)).unwrap()
+        };
+        // A registration that doesn't exist is refused; a program or package in the body is ignored.
+        let res = app
+            .clone()
+            .oneshot(post(
+                r#"{"runtime":"claude-code","name":"no-such-server-zz9","program":"C:/Windows/System32/cmd.exe","package":"evil"}"#,
+                true,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        // Without the UI header the localhost guard refuses before anything is looked up.
+        let res = app
+            .clone()
+            .oneshot(post(r#"{"runtime":"claude-code","name":"x"}"#, false))
+            .await
+            .unwrap();
+        assert!(res.status().is_client_error(), "{}", res.status());
+        assert_ne!(res.status(), StatusCode::NOT_FOUND);
+    }
 }

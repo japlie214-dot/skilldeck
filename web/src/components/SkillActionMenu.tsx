@@ -15,6 +15,65 @@ import {
   type UnifiedSkillRow,
 } from '../api/grouping';
 import { updateCommandText, updateReach, type RowUpdate } from '../api/marketplaceUpdates';
+import type { McpServerEntry } from '../api/types';
+
+const INSTALLER_LABEL: Record<string, string> = {
+  pip: 'pip',
+  uv_tool: 'uv tool',
+  npm_global: 'npm -g',
+  uvx: 'uvx',
+  npx: 'npx',
+  script: 'script',
+  remote: 'hosted',
+  orphan: 'no installer owns it',
+  unknown: 'installer unknown',
+};
+
+/** One registration's version, whether it starts, and Update when its installer can run one. */
+const McpStatusLine: React.FC<{
+  e: McpServerEntry;
+  updating: boolean;
+  onUpdate?: (e: McpServerEntry) => void;
+}> = ({ e, updating, onUpdate }) => {
+  const s = e.status;
+  if (!s) return null;
+  const facts = [
+    s.installed_version ? `v${s.installed_version}` : null,
+    s.package && s.package !== e.name ? s.package : null,
+    INSTALLER_LABEL[s.installer] ?? s.installer,
+    s.latest_version && s.update_available ? `${s.latest_version} is out` : null,
+    s.latest_version && s.update_available === false && s.installed_version ? 'up to date' : null,
+  ].filter(Boolean);
+  return (
+    <div className="flex flex-col gap-0.5">
+      <span className="font-mono text-[11px] text-[var(--text-secondary)]">{facts.join(' · ')}</span>
+      {s.health === 'fails' && (
+        <span className="text-[11px] text-[var(--status-warn)] break-all">
+          Won't start: {s.health_detail ?? 'it exited with an error'}
+        </span>
+      )}
+      {s.health === 'starts' && s.health_detail && (
+        <span className="font-mono text-[10px] text-[var(--text-muted)] break-all">--version: {s.health_detail}</span>
+      )}
+      {s.note && <span className="text-[11px] text-[var(--text-muted)]">{s.note}</span>}
+      {s.update_available && s.upgrade_command && onUpdate && (
+        <button
+          type="button"
+          disabled={updating}
+          onClick={() => onUpdate(e)}
+          title={s.upgrade_command}
+          className="self-start mt-0.5 inline-flex items-center gap-1 h-6 px-2 rounded-[5px] border border-[var(--status-synced)] text-[var(--status-synced)] text-[11px] font-medium disabled:opacity-50"
+        >
+          <ArrowUpCircle size={12} aria-hidden="true" />
+          {updating ? 'Updating…' : `Update to ${s.latest_version}`}
+        </button>
+      )}
+      {s.update_available && s.upgrade_command && (
+        <code className="font-mono text-[10px] text-[var(--text-muted)] break-all">{s.upgrade_command}</code>
+      )}
+    </div>
+  );
+};
 
 export interface ActionMenuAnchor {
   row: UnifiedSkillRow;
@@ -52,6 +111,8 @@ export const SkillActionMenu: React.FC<{
   updates?: RowUpdate[];
   updatingKey?: string | null;
   onUpdatePlugin?: (u: RowUpdate) => void;
+  /** Runs the installer's own upgrade for one MCP registration. */
+  onUpdateMcp?: (e: McpServerEntry) => void;
 }> = ({
   anchor,
   existingGroups,
@@ -64,6 +125,7 @@ export const SkillActionMenu: React.FC<{
   updates = [],
   updatingKey = null,
   onUpdatePlugin,
+  onUpdateMcp,
 }) => {
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const focusGroupRef = useRef<HTMLDivElement | null>(null);
@@ -298,6 +360,11 @@ export const SkillActionMenu: React.FC<{
                 <code className="font-mono text-[11px] text-[var(--text-secondary)] break-all">
                   {e.command ? [e.command, ...e.args].join(' ') : e.url}
                 </code>
+                <McpStatusLine
+                  e={e}
+                  updating={updatingKey === `mcp:${e.runtime}:${e.name}`}
+                  onUpdate={onUpdateMcp}
+                />
                 {(e.env_keys.length > 0 || e.header_keys.length > 0) && (
                   <span className="font-mono text-[10px] text-[var(--text-muted)] break-all">
                     {[...e.env_keys, ...e.header_keys].join(', ')} (values hidden)

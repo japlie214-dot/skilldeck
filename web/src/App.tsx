@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from './api/client';
 import { loadCachedWorkbench, saveCachedWorkbench } from './api/cache';
 import type { UnifiedSkillRow } from './api/grouping';
-import type { MarketplaceUpdatesResult, McpDiscoveryResult, WorkbenchSnapshot } from './api/types';
+import type { MarketplaceUpdatesResult, McpDiscoveryResult, McpUpdatesResult, WorkbenchSnapshot } from './api/types';
 import { AppShell, type PageId } from './components/AppShell';
 import { InspectorView, type InspectTarget } from './views/InspectorView';
 import { MarketplacesPanel } from './views/MarketplacesPanel';
@@ -125,14 +125,18 @@ export const App: React.FC = () => {
   // Marketplace update check: the server compares with local catalogs every time and asks the
   // remotes at most once a day unless forced.
   const [updates, setUpdates] = useState<MarketplaceUpdatesResult | null>(null);
+  // MCP servers: installed version, whether each starts, and PyPI / npm at most once a day.
+  const [mcpUpdates, setMcpUpdates] = useState<McpUpdatesResult | null>(null);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const loadUpdates = useCallback(
     async (force = false) => {
       setCheckingUpdates(true);
       try {
-        setUpdates(await api.marketplaceUpdates(force));
-      } catch (err) {
-        notify(err instanceof Error ? err.message : "Couldn't check marketplaces for updates.");
+        const [mp, mcpRes] = await Promise.allSettled([api.marketplaceUpdates(force), api.mcpUpdates(force)]);
+        if (mp.status === 'fulfilled') setUpdates(mp.value);
+        else notify(mp.reason instanceof Error ? mp.reason.message : "Couldn't check marketplaces for updates.");
+        if (mcpRes.status === 'fulfilled') setMcpUpdates(mcpRes.value);
+        else notify(mcpRes.reason instanceof Error ? mcpRes.reason.message : "Couldn't check MCP servers for updates.");
       } finally {
         setCheckingUpdates(false);
       }
@@ -303,6 +307,7 @@ export const App: React.FC = () => {
         <MatrixView
           workbench={workbench}
           mcp={mcp}
+          mcpUpdates={mcpUpdates}
           updates={updates}
           checkingUpdates={checkingUpdates}
           onCheckUpdates={loadUpdates}

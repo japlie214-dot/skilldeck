@@ -583,6 +583,31 @@ export interface McpServerEntry {
   command_found: boolean | null;
   version: string | null;
   source_file: string;
+  /** Attached client-side from the MCP update check. */
+  status?: McpUpdateStatus;
+}
+
+/** Version, health and update status of one MCP registration (GET /api/v1/mcp-servers/updates). */
+export interface McpUpdateStatus {
+  runtime: string;
+  name: string;
+  scope: string;
+  installer: 'pip' | 'uv_tool' | 'npm_global' | 'uvx' | 'npx' | 'script' | 'remote' | 'orphan' | 'unknown' | string;
+  package: string | null;
+  installed_version: string | null;
+  latest_version: string | null;
+  update_available: boolean | null;
+  health: 'starts' | 'fails' | 'not_checked' | string;
+  health_detail: string | null;
+  upgrade_command: string | null;
+  note: string | null;
+}
+
+export interface McpUpdatesResult {
+  servers: McpUpdateStatus[];
+  checked_at: string | null;
+  checked_now: boolean;
+  warnings: string[];
 }
 
 export interface McpDiscoveryResult {
