@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  DESKTOP_CODE_TAB,
   agentCellsForRow,
   agentFolders,
   agentHomeTarget,
@@ -8,7 +9,7 @@ import {
   detectAgents,
 } from '../src/api/capabilities.ts';
 import { groupUnifiedRows, mcpToUnifiedRows, normalizeWorkbenchRows } from '../src/api/grouping.ts';
-import { checkedAgo, marketplaceSummary, rowUpdates } from '../src/api/marketplaceUpdates.ts';
+import { checkedAgo, marketplaceSummary, rowUpdates, updateReach } from '../src/api/marketplaceUpdates.ts';
 import type {
   IndependentSkillEntry,
   McpServerEntry,
@@ -295,4 +296,51 @@ test('a marketplace reads "Up to date" only when the catalog and every plugin we
   assert.match(marketplaceSummary(unknownPlugin).text, /isn't in the catalog clone/);
   assert.equal(marketplaceSummary(m({ catalog_behind: true })).text, 'Catalog has new commits');
   assert.equal(marketplaceSummary(m({ source_kind: 'directory', catalog_behind: null, note: 'Local folder; it is always current.' })).tone, 'ok');
+});
+
+test("Claude Desktop shows what its Code tab gets from ~/.claude, without proving Desktop is installed", () => {
+  const rows = normalizeWorkbenchRows(snapshot([], [unslop()]));
+  const cells = agentCellsForRow(rows[0], TARGETS);
+  assert.equal(cells['claude-code'].staticLabel, 'v620163eedb35');
+  assert.equal(cells['claude-desktop'].staticLabel, 'v620163eedb35');
+  assert.equal(cells['claude-desktop'].via, DESKTOP_CODE_TAB);
+  assert.equal(cells['claude-code'].via, undefined, 'Claude Code has its own install');
+  // A local skill in ~/.claude/skills reaches the Code tab as well.
+  const [loc] = normalizeWorkbenchRows(snapshot([local({})], []));
+  assert.equal(agentCellsForRow(loc, TARGETS)['claude-desktop'].via, DESKTOP_CODE_TAB);
+  // Negative: Code-tab cells alone never add a Claude Desktop column.
+  const TARGETS_CODE_TAB = [target('claude', ['claude-code', 'claude-desktop-code'], true)];
+  const agents = detectAgents(TARGETS_CODE_TAB, rows.map((r) => agentCellsForRow(r, TARGETS_CODE_TAB))).map((a) => a.id);
+  assert.deepEqual(agents, ['claude-code']);
+  // Desktop's own copy wins over the Code tab view.
+  const both = normalizeWorkbenchRows(snapshot([], [unslop(), unslop({ runtime: 'claude-desktop', plugin_id: 'unslop@up' })]));
+  const d = agentCellsForRow(both[0], TARGETS)['claude-desktop'];
+  assert.equal(d.via, undefined);
+  assert.equal(d.count, 1, "the Code-tab view is not a second Desktop copy");
+  // Negative: two Claude Code copies don't show as x2 on Desktop; the duplicate shows under Claude Code.
+  const twoCc = normalizeWorkbenchRows(snapshot([local({ slug: 'unslop', display_name: 'unslop', creator: 'heydamir' })], [unslop()]));
+  const cc2 = agentCellsForRow(twoCc[0], TARGETS);
+  assert.equal(cc2['claude-code'].count, 2);
+  assert.equal(cc2['claude-desktop'].count, 1);
+  assert.equal(cc2['claude-desktop'].via, DESKTOP_CODE_TAB);
+});
+
+test('an update says which agents it reaches and which copies it leaves alone', () => {
+  const [row] = normalizeWorkbenchRows(
+    snapshot([local({ slug: 'unslop', display_name: 'unslop', target_id: 'antigravity', target_label: 'Antigravity', creator: 'heydamir' })], [unslop()]),
+  );
+  const m = {
+    harness_id: 'claude-code', name: 'heydamir', source_url: '', source_kind: 'git', catalog_behind: false, note: null,
+    update_available: true,
+    plugins: [{ plugin_id: 'unslop@heydamir', scope: 'user', installed_version: '620163eedb35', latest_version: '8091f22aaf30', update_available: true, note: null }],
+  };
+  const [u] = rowUpdates(row, { marketplaces: [m], remote_checked_at: null, remote_checked_now: false, warnings: [] });
+  const reach = updateReach(row, u);
+  assert.deepEqual(reach.reaches, ['Claude Code', "Claude Desktop's Code tab"]);
+  assert.equal(reach.untouched.length, 1, 'the Antigravity copy is separate');
+  assert.deepEqual(reach.untouched, ['Antigravity']);
+  // Another Claude Code plugin with the same skill is named as that plugin, never as "Claude Code".
+  const [row2] = normalizeWorkbenchRows(snapshot([], [unslop(), unslop({ plugin_id: 'unslop@fork', marketplace: 'fork' })]));
+  const [u2] = rowUpdates(row2, { marketplaces: [m], remote_checked_at: null, remote_checked_now: false, warnings: [] });
+  assert.deepEqual(updateReach(row2, u2).untouched, ['the unslop@fork plugin']);
 });

@@ -14,7 +14,7 @@ import {
   type SkillSourceCopy,
   type UnifiedSkillRow,
 } from '../api/grouping';
-import type { RowUpdate } from '../api/marketplaceUpdates';
+import { updateReach, type RowUpdate } from '../api/marketplaceUpdates';
 
 export interface ActionMenuAnchor {
   row: UnifiedSkillRow;
@@ -419,13 +419,24 @@ export const SkillActionMenu: React.FC<{
                   className="skill-menu-item"
                 >
                   <ArrowUpCircle size={14} strokeWidth={1.5} className="text-[var(--status-synced)]" aria-hidden="true" />
-                  <span className="truncate">
-                    {updatingKey === u.plugin.plugin_id ? 'Updating…' : `Update from ${u.marketplace.name}`}
-                    <span className="font-mono text-[11px] text-[var(--text-muted)]">
-                      {' '}
-                      {from}
-                      {to ? ` → ${to}` : ''}
+                  <span className="min-w-0 flex flex-col">
+                    <span className="truncate">
+                      {updatingKey === u.plugin.plugin_id ? 'Updating…' : `Update from ${u.marketplace.name}`}
+                      <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                        {' '}
+                        {from}
+                        {to ? ` → ${to}` : ''}
+                      </span>
                     </span>
+                    {(() => {
+                      const { reaches, untouched } = updateReach(row, u);
+                      return (
+                        <span className="text-[11px] text-[var(--text-muted)] whitespace-normal">
+                          For {reaches.join(' and ')}.
+                          {untouched.length > 0 ? ` Not ${untouched.join(', ')}: that copy is separate.` : ''}
+                        </span>
+                      );
+                    })()}
                   </span>
                 </button>
               ) : (

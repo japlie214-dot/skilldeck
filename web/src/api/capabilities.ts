@@ -78,7 +78,12 @@ export function agentFolders(targets: TargetInfo[], agentId: string): string[] {
 export interface AgentCell extends UnifiedTargetCell {
   /** How many copies / registrations this agent has of the row (2+ means duplicates). */
   count: number;
+  /** Set when the agent gets this through another agent's install, e.g. Desktop's Code tab. */
+  via?: string;
 }
+
+/** Claude Desktop's Code tab runs Claude Code on the same ~/.claude: same skills and plugins. */
+export const DESKTOP_CODE_TAB = 'Code tab';
 
 const TONE_RANK: Record<UnifiedTargetCell['staticTone'], number> = {
   local: 0,
@@ -87,9 +92,16 @@ const TONE_RANK: Record<UnifiedTargetCell['staticTone'], number> = {
   disabled: 3,
 };
 
-function putCell(cells: Record<string, AgentCell>, agentId: string, cell: UnifiedTargetCell) {
+function putCell(cells: Record<string, AgentCell>, agentId: string, cell: UnifiedTargetCell, via?: string) {
   const prev = cells[agentId];
   if (!prev) {
+    cells[agentId] = { ...cell, count: 1, ...(via ? { via } : {}) };
+    return;
+  }
+  // What an agent sees through another agent's install is not a copy of its own: it never adds
+  // to the count (duplicates show in the owning agent's column), and its own copy replaces it.
+  if (via) return;
+  if (prev.via) {
     cells[agentId] = { ...cell, count: 1 };
     return;
   }
@@ -126,6 +138,16 @@ export function agentCellsForRow(row: UnifiedSkillRow, targets: TargetInfo[]): R
               localPath: c.path,
             };
     for (const a of agents) putCell(cells, a, cell);
+    // What Claude Code has from ~/.claude, Desktop's Code tab has too.
+    const viaCodeTab =
+      c.kind === 'local'
+        ? targets.some(
+            (t) =>
+              t.def.harnesses.includes('claude-desktop-code') &&
+              (t.def.id === c.targetId || (t.def.also_reads_targets ?? []).includes(c.targetId)),
+          )
+        : c.runtime === 'claude-code';
+    if (viaCodeTab) putCell(cells, 'claude-desktop', cell, DESKTOP_CODE_TAB);
   }
   return cells;
 }
@@ -148,7 +170,8 @@ export function detectAgents(
   for (const cells of rowCells) {
     for (const [id, cell] of Object.entries(cells)) {
       // A local copy in a shared folder lists every possible reader; only count real installs.
-      if (cell.staticTone !== 'local') ids.add(id);
+      // Seeing something through Desktop's Code tab doesn't prove Desktop is installed either.
+      if (cell.staticTone !== 'local' && !cell.via) ids.add(id);
     }
   }
   const known = KNOWN_AGENTS.filter((a) => ids.has(a.id));

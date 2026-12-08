@@ -950,7 +950,13 @@ export const MatrixView: React.FC<{
                                 <td key={a.id} className="px-3 py-2 border-l border-[var(--border-hairline)]">
                                   {cell ? (
                                     <span
-                                      title={cell.count > 1 ? `${cell.count} copies for ${a.label}. First: ${cell.localPath ?? ''}` : cell.localPath}
+                                      title={
+                                        cell.via
+                                          ? `${a.label} gets this through its ${cell.via}, which runs Claude Code on the same ~/.claude install: ${cell.localPath ?? ''}`
+                                          : cell.count > 1
+                                            ? `${cell.count} copies for ${a.label}. First: ${cell.localPath ?? ''}`
+                                            : cell.localPath
+                                      }
                                       className={`font-mono text-[11px] px-1.5 py-0.5 rounded-[4px] border whitespace-nowrap ${
                                         cell.staticTone === 'local'
                                           ? 'border-[var(--status-warn)] text-[var(--status-warn)]'
@@ -962,7 +968,11 @@ export const MatrixView: React.FC<{
                                       {cell.staticLabel}
                                       {cell.count > 1 && <span className="opacity-70"> ×{cell.count}</span>}
                                     </span>
-                                  ) : (
+                                  ) : null}
+                                  {cell?.via ? (
+                                    <div className="mt-1 text-[10px] text-[var(--text-muted)] whitespace-nowrap">via {cell.via}</div>
+                                  ) : null}
+                                  {cell ? null : (
                                     <span className="text-[11px] text-[var(--text-muted)] opacity-35">—</span>
                                   )}
                                 </td>

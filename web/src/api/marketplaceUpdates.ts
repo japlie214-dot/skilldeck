@@ -1,5 +1,5 @@
-import type { UnifiedSkillRow } from './grouping';
-import type { MarketplaceUpdateStatus, MarketplaceUpdatesResult, PluginUpdateStatus } from './types';
+import { RUNTIME_DISPLAY, type UnifiedSkillRow } from './grouping.ts';
+import type { MarketplaceUpdateStatus, MarketplaceUpdatesResult, PluginUpdateStatus } from './types.ts';
 
 export interface RowUpdate {
   marketplace: MarketplaceUpdateStatus;
@@ -62,4 +62,30 @@ export function marketplaceSummary(m: MarketplaceUpdateStatus): MarketplaceSumma
     text: m.note ?? unknownPlugin?.note ?? "Can't tell if there are updates",
     tone: 'unknown',
   };
+}
+
+/**
+ * Who an update reaches. A Claude Code plugin lives in ~/.claude, which Claude Desktop's Code tab
+ * shares; every other copy of the same skill (another agent's folder or plugin) is left alone.
+ */
+export function updateReach(row: UnifiedSkillRow, u: RowUpdate): { reaches: string[]; untouched: string[] } {
+  const reaches =
+    u.marketplace.harness_id === 'claude-code'
+      ? ['Claude Code', "Claude Desktop's Code tab"]
+      : [RUNTIME_DISPLAY[u.marketplace.harness_id] ?? u.marketplace.harness_id];
+  const untouched = new Set<string>();
+  for (const c of row.copies) {
+    if (c.pluginId === u.plugin.plugin_id) continue;
+    if (c.kind === 'local' && c.targetId === 'claude') {
+      untouched.add('the copy in ~/.claude/skills');
+      continue;
+    }
+    // Another plugin for the same agent: name the plugin, not the agent the update does reach.
+    if (c.runtime === u.marketplace.harness_id && c.pluginId) {
+      untouched.add(`the ${c.pluginId} plugin`);
+      continue;
+    }
+    untouched.add(RUNTIME_DISPLAY[c.runtime] ?? c.runtime);
+  }
+  return { reaches, untouched: [...untouched] };
 }
