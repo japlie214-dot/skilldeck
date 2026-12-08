@@ -1,4 +1,5 @@
 import React from 'react';
+import { parseMarkdownBlocks } from './markdownBlocks';
 
 function renderInline(text: string): React.ReactNode[] {
   const tokens: React.ReactNode[] = [];
@@ -56,107 +57,49 @@ function renderInline(text: string): React.ReactNode[] {
   return tokens;
 }
 
+const HEADING_CLASS: Record<number, string> = {
+  1: 'text-[18px] font-medium leading-6 text-[var(--text-primary)] mt-2',
+  2: 'text-[15px] font-medium leading-5 text-[var(--text-primary)] mt-2',
+  3: 'text-[14px] font-medium leading-5 text-[var(--text-primary)] mt-1',
+};
+
 export const MarkdownPreview: React.FC<{ markdown: string }> = ({ markdown }) => {
-  const lines = markdown.replace(/\r\n/g, '\n').split('\n');
-  const blocks: React.ReactNode[] = [];
-  let i = 0;
-
-  while (i < lines.length) {
-    const line = lines[i];
-
-    if (line.startsWith('```')) {
-      const lang = line.slice(3).trim();
-      const codeLines: string[] = [];
-      i++;
-      while (i < lines.length && !lines[i].startsWith('```')) {
-        codeLines.push(lines[i]);
-        i++;
-      }
-      i++;
-      blocks.push(
-        <div
-          key={blocks.length}
-          className="border border-[var(--border-hairline)] rounded-[8px] bg-[var(--bg-subtle)] overflow-hidden"
-        >
-          {lang && (
+  const blocks = parseMarkdownBlocks(markdown).map((b, key) => {
+    if (b.kind === 'code') {
+      return (
+        <div key={key} className="border border-[var(--border-hairline)] rounded-[8px] bg-[var(--bg-subtle)] overflow-hidden">
+          {b.lang && (
             <div className="px-3 py-1 border-b border-[var(--border-hairline)] font-mono text-[11px] text-[var(--text-muted)]">
-              {lang}
+              {b.lang}
             </div>
           )}
-          <pre className="p-3 m-0 overflow-x-auto font-mono text-[12px] leading-[18px] text-[var(--text-primary)]">
-            {codeLines.join('\n')}
-          </pre>
-        </div>,
+          <pre className="p-3 m-0 overflow-x-auto font-mono text-[12px] leading-[18px] text-[var(--text-primary)]">{b.text}</pre>
+        </div>
       );
-      continue;
     }
-
-    if (line.startsWith('# ')) {
-      blocks.push(
-        <h2 key={blocks.length} className="text-[18px] font-medium leading-6 text-[var(--text-primary)] mt-2">
-          {renderInline(line.slice(2))}
-        </h2>,
+    if (b.kind === 'heading') {
+      const Tag = (['h2', 'h3', 'h4', 'h5', 'h6', 'h6'] as const)[b.level - 1];
+      return (
+        <Tag key={key} className={HEADING_CLASS[b.level] ?? 'text-[13px] font-semibold leading-5 text-[var(--text-primary)] mt-1'}>
+          {renderInline(b.text)}
+        </Tag>
       );
-      i++;
-      continue;
     }
-    if (line.startsWith('## ')) {
-      blocks.push(
-        <h3 key={blocks.length} className="text-[15px] font-medium leading-5 text-[var(--text-primary)] mt-2">
-          {renderInline(line.slice(3))}
-        </h3>,
-      );
-      i++;
-      continue;
-    }
-    if (line.startsWith('### ')) {
-      blocks.push(
-        <h4 key={blocks.length} className="text-[14px] font-medium leading-5 text-[var(--text-primary)] mt-1">
-          {renderInline(line.slice(4))}
-        </h4>,
-      );
-      i++;
-      continue;
-    }
-
-    if (/^\s*[-*]\s+/.test(line)) {
-      const items: string[] = [];
-      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
-        items.push(lines[i].replace(/^\s*[-*]\s+/, ''));
-        i++;
-      }
-      blocks.push(
-        <ul key={blocks.length} className="list-disc pl-5 space-y-1 text-[13px] text-[var(--text-secondary)]">
-          {items.map((it, idx) => (
+    if (b.kind === 'list') {
+      return (
+        <ul key={key} className="list-disc pl-5 space-y-1 text-[13px] text-[var(--text-secondary)]">
+          {b.items.map((it, idx) => (
             <li key={idx}>{renderInline(it)}</li>
           ))}
-        </ul>,
+        </ul>
       );
-      continue;
     }
-
-    if (line.trim() === '') {
-      i++;
-      continue;
-    }
-
-    const para: string[] = [];
-    while (
-      i < lines.length &&
-      lines[i].trim() !== '' &&
-      !lines[i].startsWith('#') &&
-      !lines[i].startsWith('```') &&
-      !/^\s*[-*]\s+/.test(lines[i])
-    ) {
-      para.push(lines[i]);
-      i++;
-    }
-    blocks.push(
-      <p key={blocks.length} className="text-[13px] leading-5 text-[var(--text-secondary)]">
-        {renderInline(para.join(' '))}
-      </p>,
+    return (
+      <p key={key} className="text-[13px] leading-5 text-[var(--text-secondary)]">
+        {renderInline(b.text)}
+      </p>
     );
-  }
+  });
 
   return <div className="flex flex-col gap-3">{blocks}</div>;
 };
