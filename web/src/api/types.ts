@@ -504,6 +504,25 @@ export interface QuarantineCompatibleResponse {
   source_hint: string;
   compatible_harnesses: CompatibleHarnessOption[];
   default_plugin?: string | null;
+  /** What the scanned source is: any of marketplace, plugin, mcp_server, skills. */
+  kinds: Array<'marketplace' | 'plugin' | 'mcp_server' | 'skills'>;
+  marketplace_name: string | null;
+  marketplace_plugins: string[];
+  skills: string[];
+  mcp: McpProposal | null;
+  agents_with_cli: string[];
+}
+
+/** What Skilldeck would register for a scanned MCP server (from its server.json). */
+export interface McpProposal {
+  name: string;
+  transport: string;
+  command: string | null;
+  args: string[];
+  remote_url: string | null;
+  /** Names only; values are never read. */
+  required_env: string[];
+  blocked: string | null;
 }
 
 export interface CliExecutionResult {

@@ -183,8 +183,12 @@ export const api = {
     marketplace?: string | null;
     scope?: string;
   }) => request<MarketplaceOpResponse>('POST', '/api/v1/marketplace/update', payload),
-  addMarketplace: (payload: { harness_ids: string[]; source: string }) =>
+  /** Adds a scanned marketplace; the server takes its Git URL from the Quarantine record. */
+  addMarketplace: (payload: { harness_ids: string[]; quarantine_id: string; confirm_caution: boolean }) =>
     request<MarketplaceOpResponse>('POST', '/api/v1/marketplace/add', payload),
+  /** Adds a scanned MCP server; the launch command comes from its server.json on the server. */
+  addMcpServer: (payload: { harness_ids: string[]; quarantine_id: string; confirm_caution: boolean }) =>
+    request<MarketplaceOpResponse>('POST', '/api/v1/mcp/add', payload),
   uninstallMarketplace: (payload: {
     harness_id: string;
     plugin: string;

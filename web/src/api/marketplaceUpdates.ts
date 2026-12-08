@@ -162,3 +162,51 @@ export function marketplaceAddSupport(harnessId: string): { ok: boolean; reason?
       return { ok: false, reason: "Skilldeck hasn't verified this agent's marketplace command yet." };
   }
 }
+
+/** Which agents can register an MCP server by command, mirroring the server's verified list. */
+export function mcpAddSupport(harnessId: string): { ok: boolean; reason?: string } {
+  switch (harnessId) {
+    case 'claude-code':
+    case 'codex':
+      return { ok: true };
+    case 'antigravity-cli':
+      return { ok: false, reason: 'Antigravity has no command to add an MCP server; add it in its MCP settings.' };
+    default:
+      return { ok: false, reason: "Skilldeck hasn't verified this agent's MCP command yet." };
+  }
+}
+
+export interface ScannedKind {
+  kind: 'marketplace' | 'plugin' | 'mcp_server' | 'skills';
+  label: string;
+  detail: string;
+}
+
+/** Plain lines for "what this source is", in the order the install choices appear. */
+export function describeScannedSource(c: {
+  kinds: ScannedKind['kind'][];
+  marketplace_name: string | null;
+  marketplace_plugins: string[];
+  skills: string[];
+  mcp: { name: string; command: string | null; args: string[]; remote_url: string | null; blocked: string | null } | null;
+}): ScannedKind[] {
+  const out: ScannedKind[] = [];
+  const n = (k: number, w: string) => `${k} ${w}${k === 1 ? '' : 's'}`;
+  for (const kind of c.kinds) {
+    if (kind === 'marketplace') {
+      out.push({
+        kind,
+        label: 'Marketplace',
+        detail: `${c.marketplace_name ?? 'unnamed'} · ${n(c.marketplace_plugins.length, 'plugin')}`,
+      });
+    } else if (kind === 'plugin') {
+      out.push({ kind, label: 'Plugin', detail: 'Installs through an agent that reads this plugin format.' });
+    } else if (kind === 'mcp_server' && c.mcp) {
+      const launch = c.mcp.command ? [c.mcp.command, ...c.mcp.args].join(' ') : c.mcp.remote_url ?? '';
+      out.push({ kind, label: 'MCP server', detail: c.mcp.blocked ?? `${c.mcp.name} → ${launch}` });
+    } else if (kind === 'skills') {
+      out.push({ kind, label: 'Skills', detail: n(c.skills.length, 'skill') });
+    }
+  }
+  return out;
+}

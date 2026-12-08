@@ -1133,4 +1133,95 @@ mod tests {
             .unwrap();
         assert_eq!(obs_uninstall.status(), StatusCode::CONFLICT);
     }
+    #[tokio::test]
+    async fn installs_need_a_scanned_quarantine_item_with_a_passing_verdict() {
+        let tmp = tempdir().unwrap();
+        let layout = VaultLayout::from_home(tmp.path().join("vault")).unwrap();
+        layout.ensure_dirs().unwrap();
+        let db = VaultDb::open(&layout.vault_db()).unwrap();
+        // A scanned item whose verdict is REJECT (Trojan Source bidi override -> critical).
+        let registry = skilldeck_core::AdaptersRegistry::load(&layout.adapters_toml()).unwrap();
+        let cfg = skilldeck_core::GlobalConfig::default();
+        let rejected = skilldeck_sync::ingest_markdown_into_quarantine(
+            &db,
+            &layout,
+            &cfg,
+            &registry,
+            "risky.md",
+            "---\nname: risky-q\ndescription: unsafe test\n---\nHidden \u{202E} override\n",
+        )
+        .unwrap();
+        let rejected_id = rejected.item.id.clone();
+        let state = AppState {
+            home: layout.home.clone(),
+            layout: layout.clone(),
+            db: Arc::new(Mutex::new(db)),
+            sync_lock: Arc::new(tokio::sync::Mutex::new(())),
+            workbench_cache: Arc::new(Mutex::new(WorkbenchCacheStore::default())),
+            bound_port: 3847,
+        };
+        let app = build_router(state);
+        let post = |uri: &'static str, body: &'static str| {
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header(header::HOST, "127.0.0.1:3847")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ORIGIN, "http://127.0.0.1:3847")
+                .header("x-skilldeck-client", "ui")
+                .body(Body::from(body))
+                .unwrap()
+        };
+        // The old shape (a raw source, nothing scanned) is no longer accepted.
+        let raw = app
+            .clone()
+            .oneshot(post("/api/v1/marketplace/add", r#"{"harness_ids":["claude-code"],"source":"https://github.com/x/y"}"#))
+            .await
+            .unwrap();
+        assert!(raw.status().is_client_error(), "{}", raw.status());
+        // Unknown quarantine items are refused before any command is built.
+        for uri in ["/api/v1/marketplace/add", "/api/v1/mcp/add"] {
+            let unknown = app
+                .clone()
+                .oneshot(post(uri, r#"{"harness_ids":["claude-code"],"quarantine_id":"nope"}"#))
+                .await
+                .unwrap();
+            assert_eq!(unknown.status(), StatusCode::NOT_FOUND, "{uri}");
+            let path = app
+                .clone()
+                .oneshot(post(uri, r#"{"harness_ids":["claude-code"],"quarantine_id":"../etc"}"#))
+                .await
+                .unwrap();
+            assert!(path.status().is_client_error(), "{uri}");
+        }
+        // REJECT is refused by both routes, even with the CAUTION box ticked, before any CLI is built
+        // (409 is the policy block, not the 400 for a missing source or the 404 for a missing CLI).
+        for uri in ["/api/v1/marketplace/add", "/api/v1/mcp/add"] {
+            let body = format!(
+                r#"{{"harness_ids":["claude-code","codex"],"quarantine_id":"{rejected_id}","confirm_caution":true}}"#
+            );
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header(header::HOST, "127.0.0.1:3847")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(header::ORIGIN, "http://127.0.0.1:3847")
+                        .header("x-skilldeck-client", "ui")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::CONFLICT, "{uri}");
+        }
+        let none = app
+            .clone()
+            .oneshot(post("/api/v1/mcp/add", r#"{"harness_ids":[],"quarantine_id":"nope"}"#))
+            .await
+            .unwrap();
+        assert_eq!(none.status(), StatusCode::BAD_REQUEST);
+    }
 }

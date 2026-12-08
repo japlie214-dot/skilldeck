@@ -8,6 +8,7 @@ pub mod llm_review;
 pub mod marketplace;
 pub mod marketplace_updates;
 pub mod mcp;
+pub mod mcp_install;
 pub mod pipeline;
 pub mod plugins;
 pub mod tools;
@@ -45,6 +46,7 @@ pub use marketplace::{
     resolve_default_marketplace_plugin, resolve_marketplace_cli, run_cli_specs, run_cli_specs_all,
     sync_marketplaces_from_disk,
 };
+pub use mcp_install::{McpProposal, build_mcp_add_command, mcp_add_support, mcp_proposal};
 pub use marketplace_updates::{
     MarketplaceUpdateStatus, MarketplaceUpdatesResult, PluginUpdateStatus, UpdateCheck,
     check_marketplace_updates, ls_remote_head,

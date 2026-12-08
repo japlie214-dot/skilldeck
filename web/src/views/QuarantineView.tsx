@@ -14,6 +14,7 @@ import type {
   RiskGrade,
 } from '../api/types';
 import { CliOutputDrawer } from '../components/CliOutputDrawer';
+import { InstallChoices } from '../components/InstallChoices';
 import { SkillEditor } from '../components/SkillEditor';
 import { StatusPill, riskTone } from '../components/StatusPill';
 
@@ -815,7 +816,7 @@ export const QuarantineView: React.FC<{
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="inline-flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
                           <Terminal size={14} className="text-[var(--text-muted)]" aria-hidden="true" />
-                          <span>Install via Native CLI</span>
+                          <span>Install</span>
                         </span>
                         <StatusPill
                           label={effectiveVerdict}
@@ -831,7 +832,7 @@ export const QuarantineView: React.FC<{
 
                       {effectiveVerdict === 'REJECT' && (
                         <div className="p-2 rounded-[6px] border border-[var(--status-danger)]/40 bg-[var(--bg-canvas)] text-[11px] text-[var(--status-danger)]">
-                          Blocked: Security verdict is REJECT. Review findings above or delete this Quarantine snapshot.
+                          The scan says REJECT, so it can't be installed. Review the findings below or delete it.
                         </div>
                       )}
 
@@ -844,11 +845,22 @@ export const QuarantineView: React.FC<{
                             className="mt-0.5"
                           />
                           <span>
-                            Security verdict is CAUTION. I reviewed the static/LLM findings and confirm installing this plugin via native harness CLI.
+                            The scan says CAUTION. I reviewed the findings and want to install it anyway.
                           </span>
                         </label>
                       )}
 
+                      {compatibleOpts ? (
+                        <InstallChoices
+                          key={compatibleOpts.quarantine_id}
+                          compat={compatibleOpts}
+                          allowed={effectiveVerdict === 'APPROVE' || (effectiveVerdict === 'CAUTION' && confirmCaution)}
+                          confirmCaution={confirmCaution}
+                          onResults={setCliResults}
+                          onRefreshAll={onRefreshAll}
+                          onNotify={onNotify}
+                          pluginInstall={
+                            <div className="flex flex-col gap-2.5">
                       <div className="flex flex-wrap items-center gap-2">
                         <label className="inline-flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
                           <span>Scope:</span>
@@ -927,12 +939,19 @@ export const QuarantineView: React.FC<{
                           className="h-7 px-3 rounded-[5px] bg-[var(--accent-primary)] text-white text-[12px] font-medium disabled:opacity-50 inline-flex items-center gap-1.5"
                         >
                           <Terminal size={12} aria-hidden="true" />
-                          <span>{installingCli ? 'Installing...' : `Install to Selected (${selectedHarnesses.length})`}</span>
+                          <span>{installingCli ? 'Installing…' : `Install plugin (${selectedHarnesses.length})`}</span>
                         </button>
                       </div>
 
+                            </div>
+                          }
+                        />
+                      ) : (
+                        <div className="text-[11px] text-[var(--text-muted)]">Checking what this source contains…</div>
+                      )}
+
                       <CliOutputDrawer
-                        title="Native CLI Install Output"
+                        title="Install output"
                         results={cliResults}
                         onDismiss={() => setCliResults(null)}
                       />

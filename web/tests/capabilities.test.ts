@@ -397,3 +397,30 @@ test('Antigravity plugins (no recorded marketplace) match their catalog by name;
   // Negative: a Codex row never matches another marketplace by name alone.
   assert.equal(rowUpdates(cx, { ...res, marketplaces: [mpStatus({ harness_id: 'codex', name: 'other', plugins: [plug('pony@other', true)] })] }).length, 0);
 });
+
+test('a scanned source is described by what it is, and MCP add is offered only where verified', async () => {
+  const { describeScannedSource, mcpAddSupport } = await import('../src/api/marketplaceUpdates.ts');
+  const lines = describeScannedSource({
+    kinds: ['marketplace', 'mcp_server', 'skills'],
+    marketplace_name: 'heydamir',
+    marketplace_plugins: ['unslop'],
+    skills: ['skills/a', 'skills/b'],
+    mcp: { name: 'browser-use', command: 'uvx', args: ['browser-use', '--cli-mcp'], remote_url: null, blocked: null },
+  });
+  assert.deepEqual(
+    lines.map((l) => `${l.label}: ${l.detail}`),
+    ['Marketplace: heydamir · 1 plugin', 'MCP server: browser-use → uvx browser-use --cli-mcp', 'Skills: 2 skills'],
+  );
+  // A blocked server says why instead of showing a command.
+  const blocked = describeScannedSource({
+    kinds: ['mcp_server'], marketplace_name: null, marketplace_plugins: [], skills: [],
+    mcp: { name: 'x', command: null, args: [], remote_url: null, blocked: 'server.json needs an argument you have to fill in.' },
+  });
+  assert.equal(blocked[0].detail, 'server.json needs an argument you have to fill in.');
+  // Nothing recognisable → nothing offered.
+  assert.deepEqual(describeScannedSource({ kinds: [], marketplace_name: null, marketplace_plugins: [], skills: [], mcp: null }), []);
+  assert.equal(mcpAddSupport('claude-code').ok, true);
+  assert.equal(mcpAddSupport('codex').ok, true);
+  assert.equal(mcpAddSupport('antigravity-cli').ok, false);
+  assert.equal(mcpAddSupport('cursor').ok, false);
+});

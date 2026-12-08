@@ -82,6 +82,7 @@ pub fn api_router() -> Router<AppState> {
         )
         .route("/api/v1/marketplace/update", post(post_marketplace_update))
         .route("/api/v1/marketplace/add", post(post_marketplace_add))
+        .route("/api/v1/mcp/add", post(post_mcp_add))
         .route(
             "/api/v1/marketplace/uninstall",
             post(post_marketplace_uninstall),
@@ -1908,6 +1909,15 @@ struct QuarantineCompatibleResponse {
     source_hint: String,
     default_plugin: Option<String>,
     compatible_harnesses: Vec<CompatibleHarnessOption>,
+    /// What the scanned source is: any of "marketplace", "plugin", "mcp_server", "skills".
+    kinds: Vec<String>,
+    marketplace_name: Option<String>,
+    marketplace_plugins: Vec<String>,
+    skills: Vec<String>,
+    /// Launch command read from the source's server.json, when it has one.
+    mcp: Option<skilldeck_sync::McpProposal>,
+    /// Agents whose command-line tool is on PATH.
+    agents_with_cli: Vec<String>,
 }
 
 fn effective_quarantine_verdict(
@@ -1951,12 +1961,40 @@ async fn get_quarantine_compatible(
             .unwrap_or_else(|| content_dir.to_string_lossy().to_string());
         let default_plugin = resolve_default_marketplace_plugin(&content_dir);
         let compatible_harnesses = detect_compatible_harnesses(&content_dir, &source_hint);
+        let inv = skilldeck_sync::ingest::classify_repo(&content_dir, false);
+        let mcp = skilldeck_sync::mcp_proposal(&content_dir);
+        let is_marketplace = content_dir.join(".claude-plugin/marketplace.json").is_file()
+            || content_dir.join(".agents/plugins/marketplace.json").is_file();
+        let mut kinds = Vec::new();
+        if is_marketplace {
+            kinds.push("marketplace".to_string());
+        }
+        if inv.detected_kind == "plugin" && !is_marketplace {
+            kinds.push("plugin".to_string());
+        }
+        if mcp.is_some() {
+            kinds.push("mcp_server".to_string());
+        }
+        if !inv.skills_found.is_empty() {
+            kinds.push("skills".to_string());
+        }
+        let agents_with_cli = ["claude-code", "codex", "antigravity-cli"]
+            .iter()
+            .filter(|h| resolve_marketplace_cli(h).is_some())
+            .map(|h| h.to_string())
+            .collect();
         Ok(QuarantineCompatibleResponse {
             quarantine_id: id,
             verdict,
             source_hint,
             default_plugin,
             compatible_harnesses,
+            kinds,
+            marketplace_name: inv.marketplace_name.clone(),
+            marketplace_plugins: inv.marketplace_plugins.clone(),
+            skills: inv.skills_found.clone(),
+            mcp,
+            agents_with_cli,
         })
     })
     .await?;
@@ -2084,7 +2122,23 @@ async fn post_marketplace_update(
 #[derive(Deserialize)]
 struct MarketplaceAddReq {
     harness_ids: Vec<String>,
-    source: String,
+    /// The scanned source to add. Its Git URL is taken from the Quarantine record, not the request.
+    quarantine_id: String,
+    #[serde(default)]
+    confirm_caution: bool,
+}
+
+/// The scanned item's verdict must allow installing, and returns its recorded source.
+fn vetted_source(state: &AppState, qid: &str, confirm_caution: bool) -> Result<(String, std::path::PathBuf), SkillError> {
+    validate_single_segment_id(qid)?;
+    let db = state.db.lock().expect("db mutex");
+    let item = db
+        .get_quarantine_item(qid)?
+        .ok_or_else(|| SkillError::NotFound(format!("quarantine item '{}'", qid)))?;
+    let verdict = effective_quarantine_verdict(&db, qid)?;
+    enforce_quarantine_verdict_gate(&verdict, confirm_caution)?;
+    let dir = state.layout.resolve_quarantine_content_dir(qid);
+    Ok((item.source_url.unwrap_or_default().trim().to_string(), dir))
 }
 
 /// Registers a marketplace (catalog) with each chosen agent through that agent's own CLI.
@@ -2098,6 +2152,13 @@ async fn post_marketplace_add(
             "choose at least one agent".into(),
         )));
     }
+    // Only something scanned in Quarantine, with a verdict that allows it, can be added.
+    let (source, _) = vetted_source(&state, &req.quarantine_id, req.confirm_caution)?;
+    if source.is_empty() {
+        return Err(ApiError(SkillError::InvalidArgs(
+            "this item wasn't imported from a Git URL, so there's no marketplace source to add".into(),
+        )));
+    }
     // Refuse the whole request up front if any agent can't do it; never run half a plan.
     let mut specs = Vec::new();
     for h in &req.harness_ids {
@@ -2105,10 +2166,51 @@ async fn post_marketplace_add(
         let bin = resolve_marketplace_cli(h).ok_or_else(|| {
             SkillError::NotFound(format!("{h}'s command-line tool isn't installed on PATH"))
         })?;
-        specs.push(build_marketplace_add_command(h, bin, &req.source)?);
+        specs.push(build_marketplace_add_command(h, bin, &source)?);
     }
     let _guard = state.sync_lock.lock().await;
     // Every agent gets its own result line, even if an earlier one fails to start.
+    let results = skilldeck_sync::run_cli_specs_all(&specs).await;
+    let st = state.clone();
+    let overview = run_blocking(move || {
+        let db = st.db.lock().expect("db mutex");
+        sync_marketplaces_from_disk(&db)
+    })
+    .await?;
+    Ok(ok_json(MarketplaceOpResponse { results, overview }))
+}
+
+#[derive(Deserialize)]
+struct McpAddReq {
+    harness_ids: Vec<String>,
+    quarantine_id: String,
+    #[serde(default)]
+    confirm_caution: bool,
+}
+
+/// Registers a scanned MCP server with each chosen agent through its own CLI. The launch
+/// command comes from the scanned server.json, never from the request.
+async fn post_mcp_add(
+    State(state): State<AppState>,
+    Json(req): Json<McpAddReq>,
+) -> Result<Json<ApiEnvelope<MarketplaceOpResponse>>, ApiError> {
+    if req.harness_ids.is_empty() {
+        return Err(ApiError(SkillError::InvalidArgs("choose at least one agent".into())));
+    }
+    let (_, dir) = vetted_source(&state, &req.quarantine_id, req.confirm_caution)?;
+    let proposal = skilldeck_sync::mcp_proposal(&dir).ok_or_else(|| {
+        SkillError::InvalidArgs("this source has no server.json describing an MCP server".into())
+    })?;
+    let mut specs = Vec::new();
+    for h in &req.harness_ids {
+        skilldeck_sync::mcp_add_support(h)
+            .map_err(|why| ApiError(SkillError::InvalidArgs(why.into())))?;
+        let bin = resolve_marketplace_cli(h).ok_or_else(|| {
+            SkillError::NotFound(format!("{h}'s command-line tool isn't installed on PATH"))
+        })?;
+        specs.push(skilldeck_sync::build_mcp_add_command(h, bin, &proposal)?);
+    }
+    let _guard = state.sync_lock.lock().await;
     let results = skilldeck_sync::run_cli_specs_all(&specs).await;
     let st = state.clone();
     let overview = run_blocking(move || {
