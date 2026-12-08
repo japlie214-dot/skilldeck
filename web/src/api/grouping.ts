@@ -196,7 +196,6 @@ export const RUNTIME_DISPLAY: Record<string, string> = {
   antigravity: 'Antigravity',
   codex: 'Codex CLI',
   cursor: 'Cursor',
-  'gemini-cli': 'Gemini CLI',
   'github-copilot': 'GitHub Copilot',
 };
 
@@ -218,7 +217,6 @@ const RISK_RANK: Record<RiskGrade, number> = {
 function runtimeToTargetId(runtime: string): string {
   if (runtime === 'claude-desktop' || runtime === 'claude-code') return 'claude';
   if (runtime === 'codex') return 'universal_agents';
-  if (runtime === 'gemini-cli') return 'gemini_cli';
   if (runtime === 'github-copilot') return 'copilot';
   return runtime;
 }
@@ -816,8 +814,6 @@ export function runtimeToCliHarnessId(runtime: string, pluginId?: string): strin
       return 'codex';
     case 'antigravity':
       return 'antigravity-cli';
-    case 'gemini-cli':
-      return 'gemini-cli';
     case 'github-copilot':
       return 'github-copilot';
     default:

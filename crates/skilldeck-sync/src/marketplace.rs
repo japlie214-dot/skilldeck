@@ -91,28 +91,10 @@ fn find_cli_in_path(names: &[&str], extras: &[PathBuf]) -> Option<PathBuf> {
 }
 
 pub fn resolve_marketplace_cli(harness_id: &str) -> Option<PathBuf> {
-    let home = user_home_dir();
     match harness_id {
         "claude-code" => resolve_cli_binary("cc"),
         "codex" => resolve_cli_binary("codex"),
         "antigravity-cli" => resolve_cli_binary("agy"),
-        "gemini-cli" => {
-            let mut extras = Vec::new();
-            if let Some(h) = &home {
-                extras.push(h.join(".npm-global/gemini.cmd"));
-            }
-            if let Some(appdata) = std::env::var_os("APPDATA") {
-                extras.push(PathBuf::from(appdata).join("npm/gemini.cmd"));
-            }
-            find_cli_in_path(
-                if cfg!(windows) {
-                    &["gemini.exe", "gemini.cmd", "gemini"]
-                } else {
-                    &["gemini"]
-                },
-                &extras,
-            )
-        }
         "github-copilot" => {
             let mut extras = Vec::new();
             if let Some(appdata) = std::env::var_os("APPDATA") {
@@ -150,12 +132,6 @@ pub fn list_harness_capabilities() -> Vec<HarnessCapability> {
             "Antigravity CLI",
             OrchestratorMode::FullNativeCli,
             "Wraps `agy plugin install/uninstall/enable/disable/validate`",
-        ),
-        (
-            "gemini-cli",
-            "Gemini CLI",
-            OrchestratorMode::FullNativeCli,
-            "Wraps `gemini extensions install/update/uninstall`",
         ),
         (
             "github-copilot",
@@ -216,7 +192,7 @@ pub fn list_harness_capabilities() -> Vec<HarnessCapability> {
 
 pub fn ensure_native_cli_supported(harness_id: &str) -> Result<()> {
     match harness_id {
-        "claude-code" | "codex" | "antigravity-cli" | "gemini-cli" | "github-copilot" => Ok(()),
+        "claude-code" | "codex" | "antigravity-cli" | "github-copilot" => Ok(()),
         "opencode" | "cursor" | "claude-desktop" | "claude-desktop-code" | "windsurf" | "amp" => {
             Err(SkillError::BlockedByPolicy(format!(
                 "harness '{}' is observe-only in v0.6.0 (no non-interactive marketplace CLI)",
@@ -498,16 +474,6 @@ pub fn build_install_commands(
                 args,
             });
         }
-        "gemini-cli" => {
-            let args = vec!["extensions".into(), "install".into(), target];
-            specs.push(NativeCliCommandSpec {
-                harness_id: harness_id.into(),
-                action: "install".into(),
-                display_command: format_display_command(&program, &args),
-                program,
-                args,
-            });
-        }
         "github-copilot" => {
             let args = vec!["plugin".into(), "install".into(), target];
             specs.push(NativeCliCommandSpec {
@@ -568,14 +534,39 @@ pub fn build_update_commands(
             }
         }
         "codex" => {
-            let args = vec!["plugin".into(), "marketplace".into(), "upgrade".into()];
+            // Verified against `codex plugin marketplace upgrade --help` / `codex plugin add --help`:
+            // refresh the catalog, then reinstall the plugin from it (Codex has no `plugin update`).
+            let mut mp_args = vec![
+                "plugin".into(),
+                "marketplace".into(),
+                "upgrade".into(),
+                "--json".into(),
+            ];
+            if let Some(mp) = marketplace_name.map(str::trim).filter(|s| !s.is_empty()) {
+                mp_args.push(validate_cli_token("marketplace", mp)?);
+            }
             specs.push(NativeCliCommandSpec {
                 harness_id: harness_id.into(),
-                action: "update".into(),
-                display_command: format_display_command(&program, &args),
-                program,
-                args,
+                action: "marketplace_update".into(),
+                display_command: format_display_command(&program, &mp_args),
+                program: program.clone(),
+                args: mp_args,
             });
+            if let Some(plugin) = plugin_selector.map(str::trim).filter(|s| !s.is_empty()) {
+                let up_args = vec![
+                    "plugin".into(),
+                    "add".into(),
+                    validate_cli_token("plugin", plugin)?,
+                    "--json".into(),
+                ];
+                specs.push(NativeCliCommandSpec {
+                    harness_id: harness_id.into(),
+                    action: "update".into(),
+                    display_command: format_display_command(&program, &up_args),
+                    program,
+                    args: up_args,
+                });
+            }
         }
         "antigravity-cli" => {
             let target = plugin_selector
@@ -591,23 +582,6 @@ pub fn build_update_commands(
                 "install".into(),
                 validate_cli_token("plugin", target)?,
             ];
-            specs.push(NativeCliCommandSpec {
-                harness_id: harness_id.into(),
-                action: "update".into(),
-                display_command: format_display_command(&program, &args),
-                program,
-                args,
-            });
-        }
-        "gemini-cli" => {
-            let args = match plugin_selector.map(str::trim).filter(|s| !s.is_empty()) {
-                Some(name) => vec![
-                    "extensions".into(),
-                    "update".into(),
-                    validate_cli_token("extension", name)?,
-                ],
-                None => vec!["extensions".into(), "update".into(), "--all".into()],
-            };
             specs.push(NativeCliCommandSpec {
                 harness_id: harness_id.into(),
                 action: "update".into(),
@@ -634,6 +608,43 @@ pub fn build_update_commands(
     Ok(specs)
 }
 
+/// Agents whose CLI can register a new marketplace, verified against each CLI's `--help`.
+/// Others get a plain reason instead of a guessed command.
+pub fn marketplace_add_support(harness_id: &str) -> std::result::Result<(), &'static str> {
+    match harness_id {
+        "claude-code" | "codex" => Ok(()),
+        "antigravity-cli" => Err(
+            "Antigravity has no command to add a marketplace; it uses its built-in official and partners catalogs.",
+        ),
+        _ => Err("Skilldeck hasn't verified this agent's marketplace command yet."),
+    }
+}
+
+/// `claude plugin marketplace add` / `codex plugin marketplace add`, source after `--`.
+pub fn build_marketplace_add_command(
+    harness_id: &str,
+    program: PathBuf,
+    source: &str,
+) -> Result<NativeCliCommandSpec> {
+    marketplace_add_support(harness_id).map_err(|why| SkillError::InvalidArgs(why.into()))?;
+    let src = validate_cli_token("marketplace source", source)?;
+    let args: Vec<String> = vec![
+        "plugin".into(),
+        "marketplace".into(),
+        "add".into(),
+        "--json".into(),
+        "--".into(),
+        src,
+    ];
+    Ok(NativeCliCommandSpec {
+        harness_id: harness_id.into(),
+        action: "marketplace_add".into(),
+        display_command: format_display_command(&program, &args),
+        program,
+        args,
+    })
+}
+
 /// Builds the exact §7.2 native CLI uninstall command for a harness.
 pub fn build_uninstall_command(
     harness_id: &str,
@@ -656,7 +667,6 @@ pub fn build_uninstall_command(
         ],
         "codex" => vec!["plugin".into(), "remove".into(), target, "--json".into()],
         "antigravity-cli" => vec!["plugin".into(), "uninstall".into(), target],
-        "gemini-cli" => vec!["extensions".into(), "uninstall".into(), target],
         "github-copilot" => vec!["plugin".into(), "uninstall".into(), target],
         _ => unreachable!(),
     };
@@ -685,14 +695,12 @@ pub fn detect_compatible_harnesses(
     let has_root_plugin = staged_dir.join("plugin.json").is_file();
     let has_antigravity = staged_dir.join(".antigravity-plugin/plugin.json").is_file()
         || staged_dir.join(".gemini-plugin/plugin.json").is_file();
-    let has_gemini = staged_dir.join("gemini-extension.json").is_file();
     let has_copilot = staged_dir.join(".github/plugin/plugin.json").is_file();
     let has_any_plugin = has_claude_plugin
         || has_claude_marketplace
         || has_codex
         || has_root_plugin
         || has_antigravity
-        || has_gemini
         || has_copilot;
     let has_skills = !inv.skills_found.is_empty();
 
@@ -736,14 +744,6 @@ pub fn detect_compatible_harnesses(
                     "skill bundle directory"
                 } else {
                     "no plugin.json / .antigravity-plugin manifest"
-                },
-            ),
-            "gemini-cli" => (
-                has_gemini || has_skills,
-                if has_gemini {
-                    "gemini-extension.json manifest detected"
-                } else {
-                    "extension/skill compatible"
                 },
             ),
             "github-copilot" => (
@@ -888,6 +888,28 @@ pub async fn execute_cli_spec(spec: &NativeCliCommandSpec) -> Result<CliExecutio
     })
 }
 
+/// Runs every spec even when one fails; a command that can't start or times out becomes a failed
+/// result line, so callers always see what ran for each agent.
+pub async fn run_cli_specs_all(specs: &[NativeCliCommandSpec]) -> Vec<CliExecutionResult> {
+    let mut results = Vec::with_capacity(specs.len());
+    for spec in specs {
+        results.push(match execute_cli_spec(spec).await {
+            Ok(r) => r,
+            Err(e) => CliExecutionResult {
+                harness_id: spec.harness_id.clone(),
+                action: spec.action.clone(),
+                command_line: spec.display_command.clone(),
+                exit_code: -1,
+                success: false,
+                stdout: String::new(),
+                stderr: e.to_string(),
+                duration_ms: 0,
+            },
+        });
+    }
+    results
+}
+
 pub async fn run_cli_specs(specs: &[NativeCliCommandSpec]) -> Result<Vec<CliExecutionResult>> {
     let mut results = Vec::with_capacity(specs.len());
     for spec in specs {
@@ -903,6 +925,70 @@ pub async fn run_cli_specs(specs: &[NativeCliCommandSpec]) -> Result<Vec<CliExec
 
 #[cfg(test)]
 mod tests {
+
+    #[tokio::test]
+    async fn run_all_keeps_going_when_a_command_cannot_start() {
+        let missing = |h: &str| NativeCliCommandSpec {
+            harness_id: h.into(),
+            action: "marketplace_add".into(),
+            display_command: "missing".into(),
+            program: PathBuf::from("skilldeck-test-binary-that-does-not-exist"),
+            args: vec![],
+        };
+        let res = run_cli_specs_all(&[missing("claude-code"), missing("codex")]).await;
+        assert_eq!(res.len(), 2, "the second agent still gets its line");
+        assert!(
+            res.iter()
+                .all(|r| !r.success && r.exit_code == -1 && !r.stderr.is_empty())
+        );
+        assert_eq!(res[1].harness_id, "codex");
+    }
+
+    #[test]
+    fn marketplace_add_only_for_verified_agents_and_source_after_double_dash() {
+        let spec =
+            build_marketplace_add_command("codex", PathBuf::from("codex"), "owner/repo").unwrap();
+        assert_eq!(
+            spec.args,
+            vec!["plugin", "marketplace", "add", "--json", "--", "owner/repo"]
+        );
+        let spec = build_marketplace_add_command(
+            "claude-code",
+            PathBuf::from("claude"),
+            "https://github.com/o/r.git",
+        )
+        .unwrap();
+        assert_eq!(spec.args.last().unwrap(), "https://github.com/o/r.git");
+        // Negatives: unverified agents get a reason, never a guessed command; option injection refused.
+        for h in ["antigravity-cli", "gemini-cli", "github-copilot"] {
+            assert!(
+                build_marketplace_add_command(h, PathBuf::from("x"), "o/r").is_err(),
+                "{h}"
+            );
+        }
+        assert!(build_marketplace_add_command("codex", PathBuf::from("codex"), "--evil").is_err());
+    }
+
+    #[test]
+    fn codex_update_refreshes_the_named_catalog_then_reinstalls_the_plugin() {
+        let specs = build_update_commands(
+            "codex",
+            PathBuf::from("codex"),
+            Some("pony@pony"),
+            Some("pony"),
+            None,
+        )
+        .unwrap();
+        let args: Vec<_> = specs.iter().map(|s| s.args.join(" ")).collect();
+        assert_eq!(
+            args,
+            vec![
+                "plugin marketplace upgrade --json pony",
+                "plugin add pony@pony --json"
+            ]
+        );
+    }
+
     use super::*;
     use tempfile::tempdir;
 
@@ -968,17 +1054,16 @@ mod tests {
             vec!["plugin", "install", "https://github.com/org/plugin"]
         );
 
-        let gem = build_install_commands(
-            "gemini-cli",
-            PathBuf::from("gemini"),
-            "https://github.com/org/ext",
-            None,
-            None,
-        )
-        .unwrap();
-        assert_eq!(
-            gem[0].args,
-            vec!["extensions", "install", "https://github.com/org/ext"]
+        // Gemini CLI support was removed (Antigravity covers it): no command is built for it.
+        assert!(
+            build_install_commands(
+                "gemini-cli",
+                PathBuf::from("gemini"),
+                "https://github.com/org/ext",
+                None,
+                None
+            )
+            .is_err()
         );
 
         let copilot = build_install_commands(
@@ -1053,8 +1138,8 @@ mod tests {
                 .any(|o| o.harness_id == "claude-code" && o.compatible)
         );
         assert!(
-            opts.iter()
-                .any(|o| o.harness_id == "gemini-cli" && o.compatible)
+            !opts.iter().any(|o| o.harness_id == "gemini-cli"),
+            "Gemini CLI is no longer offered"
         );
         assert!(
             opts.iter()

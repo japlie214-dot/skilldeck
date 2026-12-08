@@ -69,6 +69,13 @@ pub struct RemoteCache {
     pub failed: Vec<String>,
 }
 
+/// (marketplace name, cache key, the thread's outcome)
+type JobResult = (
+    String,
+    String,
+    std::thread::Result<(MarketplaceUpdateStatus, RemoteAsk)>,
+);
+
 enum RemoteAsk {
     NotAsked,
     Got(String),
@@ -277,9 +284,239 @@ fn plugin_status(
 /// Inputs for one check. `claude_dir` is `~/.claude` (or `CLAUDE_CONFIG_DIR`).
 pub struct UpdateCheck<'a> {
     pub claude_dir: &'a Path,
+    /// `~/.codex`, when Codex marketplaces should be checked too.
+    pub codex_home: Option<&'a Path>,
+    /// `~/.gemini`, for Antigravity's built-in catalogs and its installed plugins.
+    pub gemini_home: Option<&'a Path>,
     pub cache_path: &'a Path,
     pub now: time::OffsetDateTime,
     pub force_remote: bool,
+}
+
+/// Compares a catalog clone's HEAD with its remote (asked now if stale, else from the cache).
+/// Every path that can't compare returns a note; nothing silently reads as "up to date".
+#[allow(clippy::too_many_arguments)]
+fn compare_remote(
+    dir: &Path,
+    url: &str,
+    key: &str,
+    stale: bool,
+    cached_heads: &BTreeMap<String, String>,
+    cached_failed: &[String],
+    remote_head: &(dyn Fn(&str) -> Option<String> + Sync),
+) -> (Option<bool>, Option<String>, RemoteAsk) {
+    let local = git_stdout(dir, &["rev-parse", "HEAD"]);
+    let mut ask = RemoteAsk::NotAsked;
+    let remote = if stale {
+        let h = remote_head(url);
+        ask = match &h {
+            Some(h) => RemoteAsk::Got(h.clone()),
+            None => RemoteAsk::Failed,
+        };
+        h
+    } else {
+        cached_heads.get(key).cloned()
+    };
+    let (behind, note) = match (local, remote) {
+        (Some(l), Some(r)) => (Some(l != r), None),
+        (None, _) => (
+            None,
+            Some("Couldn't read the catalog clone's commit.".to_string()),
+        ),
+        (Some(_), None) if stale || cached_failed.iter().any(|f| f == key) => (
+            None,
+            Some("Couldn't reach the catalog's remote on the last check.".to_string()),
+        ),
+        (Some(_), None) => (
+            None,
+            Some("Not compared with its remote yet. Use Check now.".to_string()),
+        ),
+    };
+    (behind, note, ask)
+}
+
+/// A plugin manifest's declared version inside a catalog folder (Codex or Claude layout).
+fn manifest_version(dir: &Path) -> Option<String> {
+    for rel in [
+        ".codex-plugin/plugin.json",
+        ".claude-plugin/plugin.json",
+        "plugin.json",
+    ] {
+        if let Ok(raw) = std::fs::read_to_string(dir.join(rel))
+            && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
+            && let Some(ver) = v.get("version").and_then(|x| x.as_str())
+        {
+            return Some(ver.to_string());
+        }
+    }
+    None
+}
+
+/// Codex: catalog clone vs remote, and each installed plugin's version vs the catalog's.
+fn codex_marketplace_status(
+    m: &crate::codex_plugins::CodexMarketplace,
+    installed: &[crate::codex_plugins::CodexInstalledPlugin],
+    stale: bool,
+    cached_heads: &BTreeMap<String, String>,
+    cached_failed: &[String],
+    remote_head: &(dyn Fn(&str) -> Option<String> + Sync),
+) -> (MarketplaceUpdateStatus, RemoteAsk) {
+    let mut ask = RemoteAsk::NotAsked;
+    let shipped = m.source.contains("bundled-marketplaces") || m.source.contains("codex-runtimes");
+    let mut st = MarketplaceUpdateStatus {
+        harness_id: "codex".into(),
+        name: m.name.clone(),
+        source_url: if m.source_type == "git" {
+            redact_url(&m.source)
+        } else {
+            m.source.trim_start_matches(r"\\?\").to_string()
+        },
+        source_kind: m.source_type.clone(),
+        catalog_behind: None,
+        note: None,
+        plugins: Vec::new(),
+        update_available: false,
+    };
+    let clone = m.root.as_deref().filter(|r| r.join(".git").exists());
+    if m.source_type == "local" {
+        st.note = Some(if shipped {
+            "Ships with Codex; it updates when Codex updates.".into()
+        } else {
+            "Local folder; it is always current.".into()
+        });
+    } else if let Some(dir) = clone {
+        let (behind, note, a) = compare_remote(
+            dir,
+            &m.source,
+            &format!("codex:{}", m.name),
+            stale,
+            cached_heads,
+            cached_failed,
+            remote_head,
+        );
+        st.catalog_behind = behind;
+        st.note = note;
+        ask = a;
+    } else {
+        st.note = Some("Codex hasn't downloaded this catalog yet.".into());
+    }
+
+    let catalog = m
+        .root
+        .as_deref()
+        .map(crate::codex_plugins::read_catalog)
+        .unwrap_or_default();
+    for p in installed.iter().filter(|p| p.marketplace == m.name) {
+        let entry = catalog.iter().find(|e| e.name == p.name);
+        // Latest: the catalog's version, else the manifest inside the catalog (plugin folder, or the
+        // clone itself when the plugin is the marketplace repo), else unknown.
+        let latest = entry.and_then(|e| e.version.clone()).or_else(|| {
+            let root = m.root.as_deref()?;
+            let e = entry?;
+            match (e.local_path.as_deref(), e.url.as_deref()) {
+                (Some("."), _) => manifest_version(root),
+                (Some(rel), _) => manifest_version(&root.join(rel)),
+                // The plugin *is* the marketplace repo (e.g. ponytail): its manifest is in the clone.
+                (None, Some(u))
+                    if clone.is_some() && crate::codex_plugins::same_repo(u, &m.source) =>
+                {
+                    manifest_version(root)
+                }
+                // Another repository: Skilldeck has no copy of it, so it can't know the latest version.
+                _ => None,
+            }
+        });
+        let inside_catalog = m.root.as_deref().is_some_and(|r| p.dir.starts_with(r));
+        let (update_available, note) = if inside_catalog {
+            (Some(false), None) // Codex reads it straight from the catalog folder.
+        } else if entry.is_none() {
+            (None, Some("Not listed in the local catalog.".to_string()))
+        } else {
+            match (&p.version, &latest) {
+                (Some(i), Some(l)) => (Some(i != l), None),
+                _ if entry.and_then(|e| e.url.as_deref()).is_some_and(|u| !crate::codex_plugins::same_repo(u, &m.source)) => (
+                    None,
+                    Some("The plugin comes from its own repository and the catalog lists no version, so Skilldeck can't tell.".to_string()),
+                ),
+                _ => (None, Some("The catalog lists no version to compare.".to_string())),
+            }
+        };
+        st.plugins.push(PluginUpdateStatus {
+            plugin_id: p.id.clone(),
+            scope: "user".into(),
+            installed_version: p.version.clone(),
+            latest_version: latest,
+            update_available,
+            note,
+        });
+    }
+    st.update_available = st.catalog_behind == Some(true)
+        || st.plugins.iter().any(|p| p.update_available == Some(true));
+    (st, ask)
+}
+
+/// Antigravity: its built-in catalogs (refreshed by Antigravity itself) and, for any installed
+/// plugin they list, installed vs catalog version. Antigravity has no command to add catalogs.
+fn antigravity_statuses(gemini_home: &Path) -> Vec<MarketplaceUpdateStatus> {
+    let installed_root = gemini_home.join("config/plugins");
+    let mut out = Vec::new();
+    let cache = gemini_home.join("antigravity-cli/cache/marketplaces");
+    for e in std::fs::read_dir(&cache).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') || !e.path().is_dir() {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(e.path().join("marketplace.json")) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        let mut plugins = Vec::new();
+        for p in v
+            .get("plugins")
+            .and_then(|p| p.as_array())
+            .into_iter()
+            .flatten()
+        {
+            let Some(pname) = p.get("name").and_then(|n| n.as_str()) else {
+                continue;
+            };
+            let dir = installed_root.join(pname);
+            if !dir.is_dir() {
+                continue;
+            }
+            let installed = manifest_version(&dir);
+            let latest = p
+                .get("version")
+                .and_then(|x| x.as_str())
+                .map(str::to_string);
+            let (update_available, note) = match (&installed, &latest) {
+                (Some(i), Some(l)) => (Some(i != l), None),
+                _ => (None, Some("No version on one side to compare.".to_string())),
+            };
+            plugins.push(PluginUpdateStatus {
+                plugin_id: format!("{pname}@{name}"),
+                scope: "user".into(),
+                installed_version: installed,
+                latest_version: latest,
+                update_available,
+                note,
+            });
+        }
+        let update_available = plugins.iter().any(|p| p.update_available == Some(true));
+        out.push(MarketplaceUpdateStatus {
+            harness_id: "antigravity".into(),
+            name,
+            source_url: String::new(),
+            source_kind: "built-in".into(),
+            catalog_behind: None,
+            note: Some("Built into Antigravity; it refreshes this catalog itself.".into()),
+            plugins,
+            update_available,
+        });
+    }
+    out
 }
 
 /// Runs the check. `remote_head` asks a remote for its HEAD; tests inject a fake.
@@ -371,28 +608,18 @@ pub fn check_marketplace_updates(
         if source_kind == "directory" {
             st.note = Some("Local folder; it is always current.".into());
         } else if let (Some(dir), Some(url)) = (clone, raw_url.as_deref()) {
-            let local = git_stdout(dir, &["rev-parse", "HEAD"]);
-            let remote = if stale {
-                let h = remote_head(url);
-                ask = match &h {
-                    Some(h) => RemoteAsk::Got(h.clone()),
-                    None => RemoteAsk::Failed,
-                };
-                h
-            } else {
-                cached_heads.get(name).cloned()
-            };
-            // Every path that can't compare says why; nothing silently reads as "up to date".
-            match (local, remote) {
-                (Some(l), Some(r)) => st.catalog_behind = Some(l != r),
-                (None, _) => st.note = Some("Couldn't read the catalog clone's commit.".into()),
-                (Some(_), None) if stale || cached_failed.contains(name) => {
-                    st.note = Some("Couldn't reach the catalog's remote on the last check.".into())
-                }
-                (Some(_), None) => {
-                    st.note = Some("Not compared with its remote yet. Use Check now.".into())
-                }
-            }
+            let (behind, note, a) = compare_remote(
+                dir,
+                url,
+                name,
+                stale,
+                &cached_heads,
+                &cached_failed,
+                remote_head,
+            );
+            st.catalog_behind = behind;
+            st.note = note;
+            ask = a;
         } else {
             st.note = Some("Not a git clone, so Skilldeck can't compare it with its remote; Claude Code updates it itself.".into());
         }
@@ -412,27 +639,55 @@ pub fn check_marketplace_updates(
     };
 
     // Each marketplace spawns several git processes; check them side by side.
-    let joined: Vec<_> = std::thread::scope(|sc| {
-        let handles: Vec<_> = known
+    let (codex_mps, codex_installed) = match req.codex_home {
+        Some(h) => (
+            crate::codex_plugins::read_codex_config(h).0,
+            crate::codex_plugins::codex_installed_plugins(h),
+        ),
+        None => (Vec::new(), Vec::new()),
+    };
+    let codex_one = |m: &crate::codex_plugins::CodexMarketplace| {
+        codex_marketplace_status(
+            m,
+            &codex_installed,
+            stale,
+            &cached_heads,
+            &cached_failed,
+            remote_head,
+        )
+    };
+    let joined: Vec<JobResult> = std::thread::scope(|sc| {
+        let claude: Vec<_> = known
             .iter()
-            .map(|(n, km)| (n, sc.spawn(move || one(n, km))))
+            .map(|(n, km)| (n.clone(), n.clone(), sc.spawn(move || one(n, km))))
             .collect();
-        handles
+        let codex: Vec<_> = codex_mps
+            .iter()
+            .map(|m| {
+                (
+                    m.name.clone(),
+                    format!("codex:{}", m.name),
+                    sc.spawn(move || codex_one(m)),
+                )
+            })
+            .collect();
+        claude
             .into_iter()
-            .map(|(n, h)| (n.clone(), h.join()))
+            .chain(codex)
+            .map(|(n, k, h)| (n, k, h.join()))
             .collect()
     });
     let mut fresh_heads = BTreeMap::new();
     let mut failed = Vec::new();
     let mut marketplaces = Vec::new();
-    for (name, res) in joined {
+    for (name, key, res) in joined {
         match res {
             Ok((st, ask)) => {
                 match ask {
                     RemoteAsk::Got(h) => {
-                        fresh_heads.insert(st.name.clone(), h);
+                        fresh_heads.insert(key, h);
                     }
-                    RemoteAsk::Failed => failed.push(st.name.clone()),
+                    RemoteAsk::Failed => failed.push(key),
                     RemoteAsk::NotAsked => {}
                 }
                 marketplaces.push(st);
@@ -441,6 +696,10 @@ pub fn check_marketplace_updates(
                 "Checking the {name} marketplace failed unexpectedly."
             )),
         }
+    }
+
+    if let Some(g) = req.gemini_home {
+        marketplaces.extend(antigravity_statuses(g));
     }
 
     // If every remote we asked failed (offline), don't stamp the check as done: retry next refresh.
@@ -537,6 +796,8 @@ mod tests {
         check_marketplace_updates(
             &UpdateCheck {
                 claude_dir: claude,
+                codex_home: None,
+                gemini_home: None,
                 cache_path: cache,
                 now: time::OffsetDateTime::parse(now, &Rfc3339).unwrap(),
                 force_remote: force,
@@ -727,6 +988,138 @@ mod tests {
             assert_eq!(p.update_available, None, "sha {bad:?} must not be compared");
             assert!(p.note.as_deref().unwrap().contains("isn't valid"));
         }
+    }
+
+    #[test]
+    fn codex_marketplaces_compare_versions_only_where_the_catalog_can_know_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let codex = tmp.path().join(".codex");
+        let claude = tmp.path().join(".claude");
+        std::fs::create_dir_all(&claude).unwrap();
+        let rt = tmp.path().join("codex-runtimes/rt");
+        write(
+            &codex.join("config.toml"),
+            &format!(
+                "[marketplaces.pony]
+source_type = \"git\"
+source = \"https://github.com/o/pony.git\"
+             [marketplaces.dna]
+source_type = \"git\"
+source = \"https://user:tok@example.com/dna.git\"
+             [marketplaces.rt]
+source_type = \"local\"
+source = '{}'
+             [plugins.\"pony@pony\"]
+enabled = true
+[plugins.\"snow@dna\"]
+enabled = true
+[plugins.\"pdf@rt\"]
+enabled = true
+",
+                rt.display()
+            ),
+        );
+        // pony: the plugin is the marketplace repo; its manifest says 5.4.0, installed 5.3.3.
+        let pony = codex.join(".tmp/marketplaces/pony");
+        write(
+            &pony.join(".agents/plugins/marketplace.json"),
+            r#"{"plugins":[{"name":"pony","source":{"source":"url","url":"https://github.com/o/pony"}}]}"#,
+        );
+        write(
+            &pony.join(".codex-plugin/plugin.json"),
+            r#"{"name":"pony","version":"5.4.0"}"#,
+        );
+        run(&pony, &["init", "-q"]);
+        run(&pony, &["add", "-A"]);
+        run(&pony, &["commit", "-qm", "c"]);
+        write(
+            &codex.join("plugins/cache/pony/pony/5.3.3/skills/x/SKILL.md"),
+            "x",
+        );
+        // dna: plugin from another repository, no version anywhere -> can't tell.
+        let dna = codex.join(".tmp/marketplaces/dna");
+        write(
+            &dna.join(".claude-plugin/marketplace.json"),
+            r#"{"plugins":[{"name":"snow","source":{"source":"url","url":"https://example.com/snow.git"}}]}"#,
+        );
+        write(
+            &dna.join(".claude-plugin/plugin.json"),
+            r#"{"version":"9.9.9"}"#,
+        );
+        run(&dna, &["init", "-q"]);
+        run(&dna, &["add", "-A"]);
+        run(&dna, &["commit", "-qm", "c"]);
+        write(
+            &codex.join("plugins/cache/dna/snow/0.2.6/skills/s/SKILL.md"),
+            "x",
+        );
+        // rt: shipped local catalog read in place.
+        write(
+            &rt.join(".agents/plugins/marketplace.json"),
+            r#"{"plugins":[{"name":"pdf","source":{"source":"local","path":"./plugins/pdf"}}]}"#,
+        );
+        write(&rt.join("plugins/pdf/skills/p/SKILL.md"), "x");
+
+        let r = check_marketplace_updates(
+            &UpdateCheck {
+                claude_dir: &claude,
+                codex_home: Some(&codex),
+                gemini_home: None,
+                cache_path: &tmp.path().join("c.json"),
+                now: time::OffsetDateTime::parse("2026-12-08T00:00:00Z", &Rfc3339).unwrap(),
+                force_remote: false,
+            },
+            &|_| None,
+        );
+        let by: BTreeMap<_, _> = r
+            .marketplaces
+            .iter()
+            .map(|m| (m.name.as_str(), m))
+            .collect();
+        let pony = by["pony"];
+        assert_eq!(pony.harness_id, "codex");
+        assert_eq!(pony.plugins[0].update_available, Some(true));
+        assert_eq!(pony.plugins[0].latest_version.as_deref(), Some("5.4.0"));
+        // Negative: snow is another repo; the marketplace clone's 9.9.9 must not be used.
+        let snow = &by["dna"].plugins[0];
+        assert_eq!(snow.update_available, None);
+        assert_eq!(snow.latest_version, None);
+        assert!(snow.note.as_deref().unwrap().contains("its own repository"));
+        assert!(
+            !serde_json::to_string(&r).unwrap().contains("tok"),
+            "credentials redacted"
+        );
+        assert_eq!(by["rt"].plugins[0].update_available, Some(false));
+        assert!(by["rt"].note.is_some());
+    }
+
+    #[test]
+    fn antigravity_built_in_catalogs_list_only_installed_plugins_and_never_claim_a_remote_check() {
+        let tmp = tempfile::tempdir().unwrap();
+        let g = tmp.path().join(".gemini");
+        write(
+            &g.join("antigravity-cli/cache/marketplaces/official/marketplace.json"),
+            r#"{"plugins":[{"name":"x","version":"2.0.0"},{"name":"y","version":"1.0.0"}]}"#,
+        );
+        write(
+            &g.join("config/plugins/x/.claude-plugin/plugin.json"),
+            r#"{"version":"1.0.0"}"#,
+        );
+        let got = antigravity_statuses(&g);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].harness_id, "antigravity");
+        assert_eq!(
+            got[0].catalog_behind, None,
+            "Skilldeck never checks Antigravity's catalogs remotely"
+        );
+        assert!(got[0].note.is_some());
+        assert_eq!(
+            got[0].plugins.len(),
+            1,
+            "y isn't installed, so it isn't listed"
+        );
+        assert_eq!(got[0].plugins[0].update_available, Some(true));
+        assert!(got[0].update_available);
     }
 
     #[test]

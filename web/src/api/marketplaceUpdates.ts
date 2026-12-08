@@ -21,12 +21,18 @@ export function rowUpdates(row: UnifiedSkillRow, updates: MarketplaceUpdatesResu
   const out: RowUpdate[] = [];
   const seen = new Set<string>();
   for (const e of row.pluginEntries) {
-    if (!e.marketplace || seen.has(e.plugin_id)) continue;
-    const m = updates.marketplaces.find((x) => x.name === e.marketplace && x.harness_id === e.runtime);
-    const p = m?.plugins.find((x) => x.plugin_id === e.plugin_id);
-    if (m && p) {
-      seen.add(e.plugin_id);
-      out.push({ marketplace: m, plugin: p });
+    if (seen.has(e.plugin_id)) continue;
+    // Claude Code and Codex record the marketplace; Antigravity plugins don't, so match by name.
+    const candidates = updates.marketplaces.filter(
+      (x) => x.harness_id === e.runtime && (e.marketplace ? x.name === e.marketplace : e.runtime === 'antigravity'),
+    );
+    for (const m of candidates) {
+      const p = m.plugins.find((x) => x.plugin_id === e.plugin_id || (!e.marketplace && x.plugin_id === `${e.plugin_id}@${m.name}`));
+      if (p) {
+        seen.add(e.plugin_id);
+        out.push({ marketplace: m, plugin: p });
+        break;
+      }
     }
   }
   return out;
@@ -72,7 +78,9 @@ export function updateReach(row: UnifiedSkillRow, u: RowUpdate): { reaches: stri
   const reaches =
     u.marketplace.harness_id === 'claude-code'
       ? ['Claude Code', "Claude Desktop's Code tab"]
-      : [RUNTIME_DISPLAY[u.marketplace.harness_id] ?? u.marketplace.harness_id];
+      : u.marketplace.harness_id === 'codex'
+        ? ['Codex']
+        : [RUNTIME_DISPLAY[u.marketplace.harness_id] ?? u.marketplace.harness_id];
   const untouched = new Set<string>();
   for (const c of row.copies) {
     if (c.pluginId === u.plugin.plugin_id) continue;
@@ -88,4 +96,69 @@ export function updateReach(row: UnifiedSkillRow, u: RowUpdate): { reaches: stri
     untouched.add(RUNTIME_DISPLAY[c.runtime] ?? c.runtime);
   }
   return { reaches, untouched: [...untouched] };
+}
+
+/** The update check reports agents ('antigravity'); the CLI endpoints use harness ids ('antigravity-cli'). */
+export function cliHarnessOf(agentOrHarness: string): string {
+  return agentOrHarness === 'antigravity' ? 'antigravity-cli' : agentOrHarness;
+}
+
+/** The commands an update runs, for tooltips; mirrors the server's verified builders. */
+export function updateCommandText(harnessId: string, marketplace: string, plugin: string | null, scope = 'user'): string {
+  switch (harnessId) {
+    case 'claude-code':
+      return plugin
+        ? `claude plugin marketplace update ${marketplace}, then claude plugin update ${plugin} --scope ${scope}`
+        : `claude plugin marketplace update ${marketplace}`;
+    case 'codex':
+      return plugin
+        ? `codex plugin marketplace upgrade ${marketplace}, then codex plugin add ${plugin}`
+        : `codex plugin marketplace upgrade ${marketplace}`;
+    case 'antigravity':
+    case 'antigravity-cli':
+      return plugin ? `agy plugin install ${plugin}` : 'Antigravity refreshes this catalog itself';
+    default:
+      return `${harnessId} update`;
+  }
+}
+
+export interface UpdateStep {
+  harness_id: string;
+  marketplace: string;
+  plugin: string | null;
+  scope: string;
+}
+
+/**
+ * What "Update" runs for one marketplace: each plugin with a known update (its agent's CLI also
+ * refreshes the catalog first), or just the catalog when only the catalog is behind.
+ * Antigravity refreshes its built-in catalogs itself, so it only gets plugin steps.
+ */
+export function planMarketplaceUpdate(m: MarketplaceUpdateStatus): UpdateStep[] {
+  const harness_id = cliHarnessOf(m.harness_id);
+  const pending = m.plugins.filter((p) => p.update_available === true);
+  if (pending.length > 0) {
+    return pending.map((p) => ({ harness_id, marketplace: m.name, plugin: p.plugin_id, scope: p.scope }));
+  }
+  // Only catalogs fetched from a remote can be refreshed; local folders and Codex's bundled
+  // catalogs are always current, and Antigravity refreshes its built-in ones itself.
+  if (m.harness_id === 'antigravity') return [];
+  if (m.source_kind !== 'git' && m.source_kind !== 'github') return [];
+  return [{ harness_id, marketplace: m.name, plugin: null, scope: 'user' }];
+}
+
+/** Agents whose plugins come from marketplaces (catalogs); the Vet page lists only these. */
+export const MARKETPLACE_AGENTS = ['claude-code', 'codex', 'antigravity-cli', 'github-copilot'];
+
+/** Which agents can register a new marketplace, mirroring the server's verified list. */
+export function marketplaceAddSupport(harnessId: string): { ok: boolean; reason?: string } {
+  switch (harnessId) {
+    case 'claude-code':
+    case 'codex':
+      return { ok: true };
+    case 'antigravity-cli':
+      return { ok: false, reason: 'Antigravity has no command to add a marketplace; it uses its built-in official and partners catalogs.' };
+    default:
+      return { ok: false, reason: "Skilldeck hasn't verified this agent's marketplace command yet." };
+  }
 }

@@ -15,7 +15,7 @@ const REDACTED: &str = "<redacted>";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct McpServerEntry {
-    /// `claude-desktop` | `claude-code` | `codex` | `antigravity-cli` | `gemini-cli`
+    /// `claude-desktop` | `claude-code` | `codex` | `antigravity-cli`
     pub runtime: String,
     pub runtime_label: String,
     /// `user` | `project` | `extension`
@@ -49,7 +49,6 @@ pub struct McpRoots {
     pub claude_code_json: Option<PathBuf>,
     pub codex_config_toml: Option<PathBuf>,
     pub antigravity_mcp_config: Option<PathBuf>,
-    pub gemini_settings: Option<PathBuf>,
 }
 
 impl McpRoots {
@@ -76,7 +75,6 @@ impl McpRoots {
             antigravity_mcp_config: home
                 .as_ref()
                 .map(|h| h.join(".gemini/config/mcp_config.json")),
-            gemini_settings: home.as_ref().map(|h| h.join(".gemini/settings.json")),
         }
     }
 }
@@ -157,20 +155,6 @@ pub fn scan_mcp_servers_with_roots(roots: &McpRoots) -> McpDiscoveryResult {
             &json,
             "antigravity-cli",
             "Antigravity CLI",
-            "user",
-            None,
-            cfg,
-        );
-    }
-
-    if let Some(cfg) = &roots.gemini_settings
-        && let Some(json) = read_json(cfg, &mut out)
-    {
-        push_json_servers(
-            &mut out,
-            &json,
-            "gemini-cli",
-            "Gemini CLI",
             "user",
             None,
             cfg,
@@ -927,15 +911,14 @@ mod tests {
             r#"{"mcpServers":{"browser-use":{"command":"browser-use.exe","args":["--cli-mcp"]}}}"#,
         )
         .unwrap();
-        let gemini = root.join("settings.json");
-        std::fs::write(&gemini, "not json").unwrap();
+        let bad = root.join("bad_mcp_config.json");
+        std::fs::write(&bad, "not json").unwrap();
 
         let res = scan_mcp_servers_with_roots(&McpRoots {
             claude_desktop_dir: Some(desktop),
             claude_code_json: Some(cc),
             codex_config_toml: Some(codex),
             antigravity_mcp_config: Some(agy),
-            gemini_settings: Some(gemini),
         });
 
         let names: Vec<(&str, &str, &str)> = res
@@ -981,6 +964,10 @@ mod tests {
         for secret in ["bu_secret_value", "hunter2", "token=t", "\"s\""] {
             assert!(!blob.contains(secret), "leaked {secret}");
         }
-        assert!(res.warnings.iter().any(|w| w.contains("invalid JSON")));
+        let bad_res = scan_mcp_servers_with_roots(&McpRoots {
+            antigravity_mcp_config: Some(bad),
+            ..Default::default()
+        });
+        assert!(bad_res.warnings.iter().any(|w| w.contains("invalid JSON")));
     }
 }

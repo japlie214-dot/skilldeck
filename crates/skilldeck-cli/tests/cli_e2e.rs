@@ -158,7 +158,7 @@ fn cli_marketplace_list_and_policy_gates_work() {
     assert_eq!(list_json["ok"], true);
     let harnesses = list_json["data"]["harnesses"].as_array().unwrap();
     assert!(harnesses.iter().any(|h| h["harness_id"] == "claude-code"));
-    assert!(harnesses.iter().any(|h| h["harness_id"] == "gemini-cli"));
+    assert!(!harnesses.iter().any(|h| h["harness_id"] == "gemini-cli"), "Gemini CLI support was removed");
     assert!(
         harnesses
             .iter()

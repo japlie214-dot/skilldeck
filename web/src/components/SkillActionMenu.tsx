@@ -14,7 +14,7 @@ import {
   type SkillSourceCopy,
   type UnifiedSkillRow,
 } from '../api/grouping';
-import { updateReach, type RowUpdate } from '../api/marketplaceUpdates';
+import { updateCommandText, updateReach, type RowUpdate } from '../api/marketplaceUpdates';
 
 export interface ActionMenuAnchor {
   row: UnifiedSkillRow;
@@ -415,7 +415,7 @@ export const SkillActionMenu: React.FC<{
                     closeMenu();
                     onUpdatePlugin?.(u);
                   }}
-                  title={`Runs: claude plugin marketplace update ${u.marketplace.name}, then claude plugin update ${u.plugin.plugin_id} --scope ${u.plugin.scope}`}
+                  title={`Runs: ${updateCommandText(u.marketplace.harness_id, u.marketplace.name, u.plugin.plugin_id, u.plugin.scope)}`}
                   className="skill-menu-item"
                 >
                   <ArrowUpCircle size={14} strokeWidth={1.5} className="text-[var(--status-synced)]" aria-hidden="true" />

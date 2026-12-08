@@ -96,7 +96,6 @@ pub struct PluginRoots {
     pub antigravity_builtin_dirs: Vec<PathBuf>,
     pub codex_plugin_dirs: Vec<PathBuf>,
     pub cursor_plugin_dirs: Vec<PathBuf>,
-    pub gemini_extension_dirs: Vec<PathBuf>,
     pub copilot_plugin_dirs: Vec<PathBuf>,
 }
 
@@ -135,7 +134,6 @@ impl PluginRoots {
         let mut antigravity_builtin_dirs = Vec::new();
         let mut codex_plugin_dirs = Vec::new();
         let mut cursor_plugin_dirs = Vec::new();
-        let mut gemini_extension_dirs = Vec::new();
         let mut copilot_plugin_dirs = Vec::new();
         if let Some(h) = &home {
             antigravity_plugin_dirs.push(h.join(".gemini/config/plugins"));
@@ -144,7 +142,6 @@ impl PluginRoots {
             antigravity_builtin_dirs.push(h.join(".gemini/antigravity/builtin"));
             codex_plugin_dirs.push(h.join(".codex/plugins"));
             cursor_plugin_dirs.push(h.join(".cursor/plugins"));
-            gemini_extension_dirs.push(h.join(".gemini/extensions"));
             copilot_plugin_dirs.push(h.join(".copilot/installed-plugins"));
             copilot_plugin_dirs.push(h.join(".copilot/plugins"));
         }
@@ -156,7 +153,6 @@ impl PluginRoots {
             antigravity_builtin_dirs,
             codex_plugin_dirs,
             cursor_plugin_dirs,
-            gemini_extension_dirs,
             copilot_plugin_dirs,
         }
     }
@@ -259,7 +255,29 @@ pub fn scan_plugin_skills_with_roots(
 
     // 5. Codex CLI plugins (~/.codex/plugins)
     for codex_dir in &roots.codex_plugin_dirs {
-        if codex_dir.is_dir() {
+        // Real Codex layout: ~/.codex/plugins/cache/<marketplace>/<plugin>/<version>.
+        if codex_dir.join("cache").is_dir()
+            && let Some(codex_home) = codex_dir.parent()
+        {
+            scanned_sources.push(codex_dir.to_string_lossy().to_string());
+            for p in crate::codex_plugins::codex_installed_plugins(codex_home) {
+                seen_plugins.insert(("codex".into(), p.id.clone()));
+                collect_skills_from_plugin_root(
+                    "codex",
+                    &p.id,
+                    &p.name,
+                    p.version.clone(),
+                    p.enabled,
+                    &p.dir,
+                    &engine,
+                    &mut skills,
+                    &mut bundles,
+                    &mut seen_keys,
+                    &mut seen_bundles,
+                    &mut warnings,
+                );
+            }
+        } else if codex_dir.is_dir() {
             scanned_sources.push(codex_dir.to_string_lossy().to_string());
             scan_dir_plugins(
                 "codex",
@@ -282,24 +300,6 @@ pub fn scan_plugin_skills_with_roots(
             scan_dir_plugins(
                 "cursor",
                 cursor_dir,
-                &engine,
-                &mut skills,
-                &mut bundles,
-                &mut seen_keys,
-                &mut seen_plugins,
-                &mut seen_bundles,
-                &mut warnings,
-            );
-        }
-    }
-
-    // 7. Gemini CLI extensions (~/.gemini/extensions)
-    for gemini_dir in &roots.gemini_extension_dirs {
-        if gemini_dir.is_dir() {
-            scanned_sources.push(gemini_dir.to_string_lossy().to_string());
-            scan_dir_plugins(
-                "gemini-cli",
-                gemini_dir,
                 &engine,
                 &mut skills,
                 &mut bundles,
@@ -1270,20 +1270,6 @@ mod tests {
         )
         .unwrap();
 
-        // 6. Gemini CLI extension fixture
-        let gemini_exts = tmp.path().join("DotGeminiExtensions");
-        std::fs::create_dir_all(gemini_exts.join("cloud-helper/skills/gcp-deploy")).unwrap();
-        std::fs::write(
-            gemini_exts.join("cloud-helper/gemini-extension.json"),
-            r#"{"name": "cloud-helper", "version": "0.9.0", "author": "Google Gemini"}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            gemini_exts.join("cloud-helper/skills/gcp-deploy/SKILL.md"),
-            "---\nname: gcp-deploy\ndescription: Deploy Cloud Run\n---\n# GCP\n",
-        )
-        .unwrap();
-
         // 7. GitHub Copilot CLI installed-plugins/<marketplace>/<plugin> fixture
         let copilot_plugins = tmp.path().join("DotCopilotPlugins");
         std::fs::create_dir_all(copilot_plugins.join("github-official/pr-review/.github/plugin"))
@@ -1308,23 +1294,16 @@ mod tests {
             antigravity_builtin_dirs: vec![ag_builtin],
             codex_plugin_dirs: vec![codex_plugins],
             cursor_plugin_dirs: vec![cursor_plugins],
-            gemini_extension_dirs: vec![gemini_exts],
             copilot_plugin_dirs: vec![copilot_plugins],
         };
 
         let result = scan_plugin_skills_with_roots(&db, &layout, &roots).unwrap();
-        assert_eq!(result.plugin_count, 8);
-        assert_eq!(result.skills.len(), 8);
-        assert_eq!(result.enabled_skill_count, 7); // unslop disabled
-        assert_eq!(db.list_plugins().unwrap().len(), 8);
-
-        let gcp = result
-            .skills
-            .iter()
-            .find(|s| s.skill_slug == "gcp-deploy")
-            .unwrap();
-        assert_eq!(gcp.runtime, "gemini-cli");
-        assert_eq!(gcp.creator, "Google Gemini");
+        assert_eq!(result.plugin_count, 7);
+        assert_eq!(result.skills.len(), 7);
+        assert_eq!(result.enabled_skill_count, 6); // unslop disabled
+        assert_eq!(db.list_plugins().unwrap().len(), 7);
+        // Gemini CLI support was removed: no skill is attributed to it.
+        assert!(!result.skills.iter().any(|s| s.runtime == "gemini-cli"));
 
         let pr_rev = result
             .skills

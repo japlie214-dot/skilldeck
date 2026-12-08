@@ -28,8 +28,11 @@ import {
 } from '../api/capabilities';
 import {
   checkedAgo,
+  cliHarnessOf,
   marketplaceStatus,
+  planMarketplaceUpdate,
   marketplaceSummary,
+  updateCommandText,
   rowUpdates,
   type RowUpdate,
 } from '../api/marketplaceUpdates';
@@ -92,11 +95,16 @@ export const MatrixView: React.FC<{
   const [cliResults, setCliResults] = useState<CliExecutionResult[] | null>(null);
 
   // Updates run through Claude Code's own CLI; Skilldeck only starts them and shows the output.
-  const runUpdate = async (marketplace: string, pluginId: string | null, scope = 'user') => {
+  const runUpdate = async (harnessId: string, marketplace: string, pluginId: string | null, scope = 'user') => {
     const what = pluginId ?? `the ${marketplace} catalog`;
     setUpdatingKey(pluginId ?? `mp:${marketplace}`);
     try {
-      const res = await api.updateMarketplace({ harness_id: 'claude-code', marketplace, plugin: pluginId, scope });
+      const res = await api.updateMarketplace({
+        harness_id: cliHarnessOf(harnessId),
+        marketplace,
+        plugin: pluginId,
+        scope,
+      });
       setCliResults(res.results);
       onNotify(
         res.results.every((r) => r.success)
@@ -115,12 +123,9 @@ export const MatrixView: React.FC<{
   const updateWholeMarketplace = async (name: string) => {
     const m = marketplaceStatus(updates, name);
     if (!m) return;
-    const pending = m.plugins.filter((p) => p.update_available);
-    if (pending.length === 0) {
-      await runUpdate(name, null);
-      return;
+    for (const step of planMarketplaceUpdate(m)) {
+      await runUpdate(step.harness_id, step.marketplace, step.plugin, step.scope);
     }
-    for (const p of pending) await runUpdate(name, p.plugin_id, p.scope);
   };
 
   const searchRef = useRef<HTMLInputElement | null>(null);
@@ -1001,7 +1006,9 @@ export const MatrixView: React.FC<{
         onClearGroup={handleClearGroup}
         updates={menuAnchor ? rowUpdates(menuAnchor.row, updates) : []}
         updatingKey={updatingKey}
-        onUpdatePlugin={(u: RowUpdate) => void runUpdate(u.marketplace.name, u.plugin.plugin_id, u.plugin.scope)}
+        onUpdatePlugin={(u: RowUpdate) =>
+          void runUpdate(u.marketplace.harness_id, u.marketplace.name, u.plugin.plugin_id, u.plugin.scope)
+        }
       />
     </section>
   );
@@ -1025,7 +1032,6 @@ const MarketplaceGroupStatus: React.FC<{
       </span>
     );
   }
-  const pending = status.plugins.filter((p) => p.update_available).length;
   const { text } = marketplaceSummary(status);
   return (
     <span className="flex items-center gap-2 min-w-0 font-mono text-[11px] text-[var(--text-muted)]">
@@ -1045,7 +1051,9 @@ const MarketplaceGroupStatus: React.FC<{
             e.stopPropagation();
             onUpdate();
           }}
-          title={pending ? 'Runs claude plugin update for each plugin with an update' : 'Runs claude plugin marketplace update'}
+          title={`Runs: ${planMarketplaceUpdate(status)
+            .map((s) => updateCommandText(status.harness_id, s.marketplace, s.plugin, s.scope))
+            .join('; ')}`}
           className="h-6 px-2 rounded-[4px] border border-[var(--status-synced)] text-[var(--status-synced)] bg-[var(--bg-surface)] hover:bg-[var(--bg-subtle)] disabled:opacity-50"
         >
           {updating ? 'Updating…' : 'Update'}

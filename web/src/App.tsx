@@ -340,7 +340,13 @@ export const App: React.FC = () => {
             onRefreshAll={() => loadWorkbench(true)}
             onNotify={notify}
           />
-          <MarketplacesPanel onRefreshAll={() => loadWorkbench(true)} onNotify={notify} />
+          <MarketplacesPanel
+            updates={updates}
+            checkingUpdates={checkingUpdates}
+            onCheckUpdates={loadUpdates}
+            onRefreshAll={() => loadWorkbench(true)}
+            onNotify={notify}
+          />
         </div>
       )}
 

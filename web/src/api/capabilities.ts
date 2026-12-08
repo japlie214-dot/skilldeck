@@ -15,7 +15,6 @@ export const KNOWN_AGENTS: AgentDef[] = [
   { id: 'claude-desktop', label: 'Claude Desktop' },
   { id: 'codex', label: 'Codex' },
   { id: 'antigravity', label: 'Antigravity' },
-  { id: 'gemini-cli', label: 'Gemini CLI' },
   { id: 'cursor', label: 'Cursor' },
   { id: 'github-copilot', label: 'GitHub Copilot' },
   { id: 'windsurf', label: 'Windsurf' },
@@ -154,7 +153,7 @@ export function agentCellsForRow(row: UnifiedSkillRow, targets: TargetInfo[]): R
 
 /**
  * Agent columns: an agent is shown when its own folder exists or something is registered for it.
- * A shared folder such as ~/.agents/skills does not prove Cursor or Gemini CLI is installed.
+ * A shared folder such as ~/.agents/skills does not prove Cursor or OpenCode is installed.
  */
 export function detectAgents(
   targets: TargetInfo[],

@@ -549,7 +549,7 @@ export interface WorkbenchRefreshResponse {
 }
 
 export interface McpServerEntry {
-  runtime: 'claude-desktop' | 'claude-code' | 'codex' | 'antigravity-cli' | 'gemini-cli' | string;
+  runtime: 'claude-desktop' | 'claude-code' | 'codex' | 'antigravity-cli' | string;
   runtime_label: string;
   scope: 'user' | 'project' | 'extension' | string;
   project_path: string | null;

@@ -96,9 +96,9 @@ struct McpArgs {
 
 #[derive(Subcommand)]
 enum McpSub {
-    /// List MCP servers registered in Claude Desktop, Claude Code, Codex, Antigravity and Gemini CLI
+    /// List MCP servers registered in Claude Desktop, Claude Code, Codex and Antigravity
     List {
-        /// Only show one runtime (`claude-desktop`, `claude-code`, `codex`, `antigravity-cli`, `gemini-cli`)
+        /// Only show one runtime (`claude-desktop`, `claude-code`, `codex`, `antigravity-cli`)
         #[arg(long)]
         runtime: Option<String>,
     },
@@ -182,7 +182,7 @@ enum MarketplaceSub {
     List,
     /// Install a plugin/source through a harness's native CLI (blocked on REJECT quarantine verdict)
     Install {
-        /// Comma-separated or single harness ID (`claude-code`, `codex`, `antigravity-cli`, `gemini-cli`, `github-copilot`)
+        /// Comma-separated or single harness ID (`claude-code`, `codex`, `antigravity-cli`, `github-copilot`)
         harness_ids: String,
         source: String,
         #[arg(long)]

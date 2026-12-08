@@ -453,7 +453,6 @@ pub fn classify_repo(src_dir: &Path, is_markdown_file: bool) -> RepoInventory {
             "claude-code".into(),
             "codex".into(),
             "antigravity-cli".into(),
-            "gemini-cli".into(),
             "github-copilot".into(),
         ];
         return inv;
@@ -643,9 +642,6 @@ pub fn classify_repo(src_dir: &Path, is_markdown_file: bool) -> RepoInventory {
         || (!has_any_plugin && has_skills)
     {
         inv.compatible_harnesses.push("antigravity-cli".into());
-    }
-    if has_gemini || has_skills {
-        inv.compatible_harnesses.push("gemini-cli".into());
     }
     if has_copilot || has_claude_plugin || has_skills {
         inv.compatible_harnesses.push("github-copilot".into());

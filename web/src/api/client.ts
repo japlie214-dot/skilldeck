@@ -183,6 +183,8 @@ export const api = {
     marketplace?: string | null;
     scope?: string;
   }) => request<MarketplaceOpResponse>('POST', '/api/v1/marketplace/update', payload),
+  addMarketplace: (payload: { harness_ids: string[]; source: string }) =>
+    request<MarketplaceOpResponse>('POST', '/api/v1/marketplace/add', payload),
   uninstallMarketplace: (payload: {
     harness_id: string;
     plugin: string;

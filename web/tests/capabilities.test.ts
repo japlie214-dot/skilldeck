@@ -9,7 +9,15 @@ import {
   detectAgents,
 } from '../src/api/capabilities.ts';
 import { groupUnifiedRows, mcpToUnifiedRows, normalizeWorkbenchRows } from '../src/api/grouping.ts';
-import { checkedAgo, marketplaceSummary, rowUpdates, updateReach } from '../src/api/marketplaceUpdates.ts';
+import {
+  checkedAgo,
+  marketplaceAddSupport,
+  marketplaceSummary,
+  planMarketplaceUpdate,
+  rowUpdates,
+  updateCommandText,
+  updateReach,
+} from '../src/api/marketplaceUpdates.ts';
 import type {
   IndependentSkillEntry,
   McpServerEntry,
@@ -44,7 +52,7 @@ function target(id: string, harnesses: string[], detected: boolean, alsoReads: s
 
 const TARGETS = [
   target('claude', ['claude-code', 'claude-desktop-code'], true),
-  target('universal_agents', ['codex', 'cursor', 'gemini-cli', 'amp'], true),
+  target('universal_agents', ['codex', 'cursor', 'amp'], true),
   target('antigravity', ['antigravity-cli', 'antigravity-ide'], true),
   target('cursor', ['cursor'], false, ['universal_agents', 'claude']),
 ];
@@ -157,7 +165,7 @@ test('agent columns come from an agent’s own folder or a real install, never a
   // Negative: ~/.agents/skills existing must not invent Codex, Cursor, Gemini CLI or Amp columns,
   // and a local copy readable by Cursor must not make Cursor appear.
   for (const absent of ['codex', 'cursor', 'gemini-cli', 'amp']) assert.ok(!agents.includes(absent));
-  assert.equal(detectAgents(TARGETS, [], true).length, 9, 'showing all agents lists every known one');
+  assert.equal(detectAgents(TARGETS, [], true).length, 8, 'showing all agents lists every known one');
 });
 
 test('disabled and built-in copies are labelled, and duplicates per agent are counted', () => {
@@ -343,4 +351,49 @@ test('an update says which agents it reaches and which copies it leaves alone', 
   const [row2] = normalizeWorkbenchRows(snapshot([], [unslop(), unslop({ plugin_id: 'unslop@fork', marketplace: 'fork' })]));
   const [u2] = rowUpdates(row2, { marketplaces: [m], remote_checked_at: null, remote_checked_now: false, warnings: [] });
   assert.deepEqual(updateReach(row2, u2).untouched, ['the unslop@fork plugin']);
+});
+
+const mpStatus = (o: object) => ({
+  harness_id: 'claude-code', name: 'mp', source_url: '', source_kind: 'git', catalog_behind: false, note: null,
+  update_available: false, plugins: [] as never[], ...o,
+});
+const plug = (id: string, available: boolean | null) => ({
+  plugin_id: id, scope: 'user', installed_version: '1', latest_version: '2', update_available: available, note: null,
+});
+
+test('updating a marketplace runs each plugin with an update, or just the catalog, through the right CLI', () => {
+  assert.deepEqual(planMarketplaceUpdate(mpStatus({ plugins: [plug('a@mp', true), plug('b@mp', false)] })), [
+    { harness_id: 'claude-code', marketplace: 'mp', plugin: 'a@mp', scope: 'user' },
+  ]);
+  assert.deepEqual(planMarketplaceUpdate(mpStatus({ harness_id: 'codex' })), [
+    { harness_id: 'codex', marketplace: 'mp', plugin: null, scope: 'user' },
+  ]);
+  // Antigravity refreshes its built-in catalogs itself: only plugin steps, with its CLI's harness id.
+  assert.deepEqual(planMarketplaceUpdate(mpStatus({ harness_id: 'antigravity' })), []);
+  assert.equal(planMarketplaceUpdate(mpStatus({ harness_id: 'antigravity', plugins: [plug('x@official', true)] }))[0].harness_id, 'antigravity-cli');
+  assert.match(updateCommandText('codex', 'pony', 'pony@pony'), /codex plugin marketplace upgrade pony, then codex plugin add pony@pony/);
+  // Negative: nothing to refresh for local folders or catalogs that ship with the agent.
+  assert.deepEqual(planMarketplaceUpdate(mpStatus({ source_kind: 'directory', catalog_behind: null })), []);
+  assert.deepEqual(planMarketplaceUpdate(mpStatus({ harness_id: 'codex', source_kind: 'local', catalog_behind: null })), []);
+});
+
+test('only agents with a verified command can add a marketplace; the rest say why', () => {
+  assert.ok(marketplaceAddSupport('claude-code').ok);
+  assert.ok(marketplaceAddSupport('codex').ok);
+  for (const h of ['antigravity-cli', 'github-copilot', 'gemini-cli']) {
+    const r = marketplaceAddSupport(h);
+    assert.equal(r.ok, false, h);
+    assert.ok(r.reason && r.reason.length > 10, h);
+  }
+});
+
+test('Antigravity plugins (no recorded marketplace) match their catalog by name; Codex rows need their own marketplace', () => {
+  const [agy] = normalizeWorkbenchRows(snapshot([], [plugin({ plugin_id: 'kanban', plugin_name: 'kanban', skill_slug: 'kb', display_name: 'kb', marketplace: null })]));
+  const res = { marketplaces: [mpStatus({ harness_id: 'antigravity', name: 'official', plugins: [plug('kanban@official', true)] })],
+    remote_checked_at: null, remote_checked_now: false, warnings: [] };
+  assert.equal(rowUpdates(agy, res).length, 1);
+  const [cx] = normalizeWorkbenchRows(snapshot([], [plugin({ runtime: 'codex', plugin_id: 'pony@pony', plugin_name: 'pony', marketplace: 'pony', skill_slug: 'p', display_name: 'p' })]));
+  assert.equal(rowUpdates(cx, { ...res, marketplaces: [mpStatus({ harness_id: 'codex', name: 'pony', plugins: [plug('pony@pony', true)] })] }).length, 1);
+  // Negative: a Codex row never matches another marketplace by name alone.
+  assert.equal(rowUpdates(cx, { ...res, marketplaces: [mpStatus({ harness_id: 'codex', name: 'other', plugins: [plug('pony@other', true)] })] }).length, 0);
 });

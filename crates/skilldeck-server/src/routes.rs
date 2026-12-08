@@ -37,7 +37,8 @@ use skilldeck_sync::{
     sync_marketplaces_from_disk, update_tools,
 };
 use skilldeck_sync::{
-    MarketplaceUpdatesResult, UpdateCheck, check_marketplace_updates, ls_remote_head,
+    MarketplaceUpdatesResult, UpdateCheck, build_marketplace_add_command,
+    check_marketplace_updates, ls_remote_head, marketplace_add_support,
 };
 
 use crate::state::{ApiEnvelope, ApiError, AppState, ok_json, run_blocking, workbench_cache_key};
@@ -80,6 +81,7 @@ pub fn api_router() -> Router<AppState> {
             post(post_marketplace_install),
         )
         .route("/api/v1/marketplace/update", post(post_marketplace_update))
+        .route("/api/v1/marketplace/add", post(post_marketplace_add))
         .route(
             "/api/v1/marketplace/uninstall",
             post(post_marketplace_uninstall),
@@ -155,7 +157,6 @@ fn runtime_to_target_id(runtime: &str) -> &str {
         "antigravity" => "antigravity",
         "codex" => "universal_agents",
         "cursor" => "cursor",
-        "gemini-cli" => "gemini_cli",
         "github-copilot" => "copilot",
         other => other,
     }
@@ -1499,10 +1500,21 @@ async fn get_marketplace_updates(
             .map(std::path::PathBuf::from)
             .filter(|p| p.is_absolute())
             .or_else(|| skilldeck_core::user_home_dir().map(|h| h.join(".claude")));
+        let codex_home = std::env::var_os("CODEX_HOME")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| skilldeck_core::user_home_dir().map(|h| h.join(".codex")))
+            .filter(|p| p.is_dir());
+        let gemini_home = skilldeck_core::user_home_dir()
+            .map(|h| h.join(".gemini"))
+            .filter(|p| p.is_dir());
         Ok(match claude_dir {
             Some(dir) => check_marketplace_updates(
                 &UpdateCheck {
                     claude_dir: &dir,
+                    codex_home: codex_home.as_deref(),
+                    gemini_home: gemini_home.as_deref(),
                     cache_path: &cache_path,
                     now: time::OffsetDateTime::now_utc(),
                     force_remote: q.force,
@@ -2066,6 +2078,44 @@ async fn post_marketplace_update(
     })
     .await?;
 
+    Ok(ok_json(MarketplaceOpResponse { results, overview }))
+}
+
+#[derive(Deserialize)]
+struct MarketplaceAddReq {
+    harness_ids: Vec<String>,
+    source: String,
+}
+
+/// Registers a marketplace (catalog) with each chosen agent through that agent's own CLI.
+/// Adding a catalog installs nothing; plugins are still installed (and vetted) separately.
+async fn post_marketplace_add(
+    State(state): State<AppState>,
+    Json(req): Json<MarketplaceAddReq>,
+) -> Result<Json<ApiEnvelope<MarketplaceOpResponse>>, ApiError> {
+    if req.harness_ids.is_empty() {
+        return Err(ApiError(SkillError::InvalidArgs(
+            "choose at least one agent".into(),
+        )));
+    }
+    // Refuse the whole request up front if any agent can't do it; never run half a plan.
+    let mut specs = Vec::new();
+    for h in &req.harness_ids {
+        marketplace_add_support(h).map_err(|why| ApiError(SkillError::InvalidArgs(why.into())))?;
+        let bin = resolve_marketplace_cli(h).ok_or_else(|| {
+            SkillError::NotFound(format!("{h}'s command-line tool isn't installed on PATH"))
+        })?;
+        specs.push(build_marketplace_add_command(h, bin, &req.source)?);
+    }
+    let _guard = state.sync_lock.lock().await;
+    // Every agent gets its own result line, even if an earlier one fails to start.
+    let results = skilldeck_sync::run_cli_specs_all(&specs).await;
+    let st = state.clone();
+    let overview = run_blocking(move || {
+        let db = st.db.lock().expect("db mutex");
+        sync_marketplaces_from_disk(&db)
+    })
+    .await?;
     Ok(ok_json(MarketplaceOpResponse { results, overview }))
 }
 
