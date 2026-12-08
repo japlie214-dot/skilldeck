@@ -1,8 +1,8 @@
-// One row per capability (skill or MCP server), one column per agent.
-// Answers "what can each of my agents do right now?" from evidence already on disk:
-// skill folders map to the agents that read them, plugins and MCP servers to their runtime.
-import { normalizeWorkbenchRows, type UnifiedSkillRow } from './grouping.ts';
-import type { McpDiscoveryResult, McpServerEntry, TargetInfo, WorkbenchSnapshot } from './types.ts';
+// Maps inventory rows (skills and MCP servers) onto agent columns, so the table answers
+// "what can each of my agents do right now?" from evidence already on disk:
+// a skill folder counts for every agent that reads it; plugins and MCP servers for their runtime.
+import type { UnifiedSkillRow, UnifiedTargetCell } from './grouping.ts';
+import type { TargetInfo } from './types.ts';
 
 export interface AgentDef {
   id: string;
@@ -39,204 +39,122 @@ export function agentIdOf(harnessOrRuntime: string): string {
   }
 }
 
-export type CellState = 'yes' | 'off' | 'differs';
-export type CapabilityStatus = 'ok' | 'risk' | 'drift' | 'broken';
-
-export interface CapabilityLocation {
-  agentId: string;
-  /** One-line "where": a folder path, `plugin name vX`, or an MCP launch line. */
-  detail: string;
-  enabled: boolean;
+function readersOf(t: TargetInfo): Set<string> {
+  return new Set(t.def.harnesses.map(agentIdOf));
 }
 
-export interface CapabilityRow {
-  key: string;
-  kind: 'skill' | 'mcp';
-  name: string;
-  description: string;
-  creator: string;
-  status: CapabilityStatus;
-  /** Plain-language reason for a non-ok status. */
-  attention: string | null;
-  cells: Record<string, CellState>;
-  locations: CapabilityLocation[];
-  skill?: UnifiedSkillRow;
-  mcp?: McpServerEntry[];
-}
-
-export interface CapabilityModel {
-  agents: AgentDef[];
-  rows: CapabilityRow[];
-}
-
-/** Which agents read a skill folder target: its own harnesses plus targets that also read it. */
-function folderReaders(targets: TargetInfo[], targetId: string): string[] {
+/** Agents that read a skill folder target: its own harnesses plus targets that also read it. */
+export function folderReaders(targets: TargetInfo[], targetId: string): string[] {
   const out = new Set<string>();
   for (const t of targets) {
     if (t.def.id === targetId || (t.def.also_reads_targets ?? []).includes(targetId)) {
-      for (const h of t.def.harnesses) out.add(agentIdOf(h));
+      for (const a of readersOf(t)) out.add(a);
     }
   }
   return [...out];
 }
 
-function mergeCell(prev: CellState | undefined, next: CellState): CellState {
-  if (prev === 'differs' || next === 'differs') return 'differs';
-  if (prev === 'yes' || next === 'yes') return 'yes';
-  return 'off';
+/** The folder that belongs to one agent alone (e.g. ~/.claude/skills for Claude Code). */
+export function agentHomeTarget(targets: TargetInfo[], agentId: string): TargetInfo | null {
+  return (
+    targets.find((t) => {
+      const r = readersOf(t);
+      return r.size === 1 && r.has(agentId);
+    }) ?? null
+  );
 }
 
-function skillRow(row: UnifiedSkillRow, targets: TargetInfo[]): CapabilityRow {
-  const locations: CapabilityLocation[] = [];
-  for (const c of row.copies) {
-    const agents =
-      c.kind === 'local' ? folderReaders(targets, c.targetId) : [agentIdOf(c.runtime)];
-    const detail =
-      c.kind === 'local'
-        ? c.path
-        : c.kind === 'builtin'
-          ? 'built-in'
-          : `plugin ${c.pluginName ?? c.qualifier}${c.version ? ` v${c.version}` : ''}`;
-    for (const agentId of agents) locations.push({ agentId, detail, enabled: c.enabled });
-  }
-  const drift = row.hasHashDivergence || row.hasVersionDrift;
-  const cells: Record<string, CellState> = {};
-  for (const l of locations) {
-    cells[l.agentId] = mergeCell(cells[l.agentId], l.enabled ? (drift ? 'differs' : 'yes') : 'off');
-  }
-  const risky = row.riskGrade === 'high' || row.riskGrade === 'critical';
-  const status: CapabilityStatus = risky ? 'risk' : drift ? 'drift' : 'ok';
-  const topFinding = row.findings[0];
-  const attention = risky
-    ? `Risk: ${topFinding?.message ?? `${row.riskGrade} findings`}. Review before trusting.`
-    : drift
-      ? row.hasHashDivergence
-        ? 'Copies differ between agents.'
-        : 'Agents have different versions.'
-      : null;
-  return {
-    key: `skill:${row.itemKey}`,
-    kind: 'skill',
-    name: row.displayName || row.slug,
-    description: row.description,
-    creator: row.creator,
-    status,
-    attention,
-    cells,
-    locations,
-    skill: row,
-  };
-}
-
-function launchLine(e: McpServerEntry): string {
-  if (e.command) return [e.command, ...e.args].join(' ');
-  return e.url ?? '';
-}
-
-function baseName(cmd: string): string {
-  return cmd.split(/[\\/]/).pop() ?? cmd;
-}
-
-function mcpRows(entries: McpServerEntry[]): CapabilityRow[] {
-  const groups = new Map<string, McpServerEntry[]>();
-  for (const e of entries) {
-    const k = e.name.toLowerCase();
-    groups.set(k, [...(groups.get(k) ?? []), e]);
-  }
-  return [...groups.entries()].map(([k, list]) => {
-    const differs = new Set(list.map(launchLine)).size > 1;
-    const broken = list.some((e) => e.command_found === false);
-    const cells: Record<string, CellState> = {};
-    const locations: CapabilityLocation[] = list.map((e) => ({
-      agentId: agentIdOf(e.runtime),
-      detail: launchLine(e),
-      enabled: e.enabled,
-    }));
-    for (const l of locations) {
-      cells[l.agentId] = mergeCell(cells[l.agentId], l.enabled ? (differs ? 'differs' : 'yes') : 'off');
-    }
-    const first = list[0];
-    const description = first.command
-      ? `${first.transport} · ${baseName(first.command)}`
-      : `${first.transport} · ${first.url ?? ''}`;
-    const scopes = new Set(list.map((e) => e.scope));
-    const creator = scopes.has('extension')
-      ? 'Desktop extension'
-      : scopes.has('project')
-        ? 'Project config'
-        : 'Agent config';
-    return {
-      key: `mcp:${k}`,
-      kind: 'mcp' as const,
-      name: first.name,
-      description,
-      creator,
-      status: broken ? 'broken' : differs ? 'drift' : 'ok',
-      attention: broken
-        ? 'A launch command points to a file that no longer exists.'
-        : differs
-          ? 'Each agent launches it differently.'
-          : null,
-      cells,
-      locations,
-      mcp: list,
-    };
-  });
-}
-
-function detectedAgents(
-  snapshot: WorkbenchSnapshot | null,
-  mcp: McpDiscoveryResult | null,
-  rows: CapabilityRow[],
-): AgentDef[] {
+/** Every skill folder an agent reads, for the column tooltip. */
+export function agentFolders(targets: TargetInfo[], agentId: string): string[] {
   const ids = new Set<string>();
-  // A detected folder only proves an agent exists when it is that agent's own folder. Shared
-  // folders like ~/.agents/skills exist without Cursor or Gemini CLI being installed.
-  for (const t of snapshot?.targets ?? []) {
-    const readers = new Set(t.def.harnesses.map(agentIdOf));
-    if (t.detected && readers.size === 1) ids.add([...readers][0]);
+  for (const t of targets) {
+    if (!readersOf(t).has(agentId)) continue;
+    ids.add(t.def.id);
+    for (const extra of t.def.also_reads_targets ?? []) ids.add(extra);
   }
-  for (const p of snapshot?.plugins?.skills ?? []) ids.add(agentIdOf(p.runtime));
-  for (const e of mcp?.servers ?? []) ids.add(agentIdOf(e.runtime));
-  // Only keep agents that are known or actually hold a capability (drops unrelated
-  // harness ids such as `amp` that are merely listed as readers of a shared folder).
-  const used = new Set(rows.flatMap((r) => Object.keys(r.cells)));
+  return targets.filter((t) => ids.has(t.def.id)).map((t) => t.def.global_dir);
+}
+
+export interface AgentCell extends UnifiedTargetCell {
+  /** How many copies / registrations this agent has of the row (2+ means duplicates). */
+  count: number;
+}
+
+const TONE_RANK: Record<UnifiedTargetCell['staticTone'], number> = {
+  local: 0,
+  plugin: 1,
+  builtin: 2,
+  disabled: 3,
+};
+
+function putCell(cells: Record<string, AgentCell>, agentId: string, cell: UnifiedTargetCell) {
+  const prev = cells[agentId];
+  if (!prev) {
+    cells[agentId] = { ...cell, count: 1 };
+    return;
+  }
+  // Keep the most "live" copy as the label (an enabled copy beats a disabled one).
+  const keep = TONE_RANK[cell.staticTone] < TONE_RANK[prev.staticTone] ? cell : prev;
+  cells[agentId] = { ...keep, count: prev.count + 1 };
+}
+
+/** Per-agent cells for one row: version label, tone, path tooltip, and duplicate count. */
+export function agentCellsForRow(row: UnifiedSkillRow, targets: TargetInfo[]): Record<string, AgentCell> {
+  const cells: Record<string, AgentCell> = {};
+  if (row.mcpEntries) {
+    for (const e of row.mcpEntries) {
+      putCell(cells, agentIdOf(e.runtime), {
+        staticLabel: !e.enabled ? 'disabled' : e.version ? `v${e.version}` : e.transport,
+        staticTone: e.enabled ? 'plugin' : 'disabled',
+        versionTag: e.version,
+        localPath: e.command ? [e.command, ...e.args].join(' ') : (e.url ?? ''),
+      });
+    }
+    return cells;
+  }
+  for (const c of row.copies) {
+    const agents = c.kind === 'local' ? folderReaders(targets, c.targetId) : [agentIdOf(c.runtime)];
+    const cell: UnifiedTargetCell =
+      c.kind === 'builtin'
+        ? { staticLabel: 'built-in', staticTone: 'builtin', versionTag: c.version, localPath: c.path }
+        : !c.enabled
+          ? { staticLabel: 'disabled', staticTone: 'disabled', versionTag: c.version, localPath: c.path }
+          : {
+              staticLabel: c.version ? `v${c.version}` : c.kind === 'local' ? 'local' : 'plugin',
+              staticTone: c.kind === 'local' ? 'local' : 'plugin',
+              versionTag: c.version,
+              localPath: c.path,
+            };
+    for (const a of agents) putCell(cells, a, cell);
+  }
+  return cells;
+}
+
+/**
+ * Agent columns: an agent is shown when its own folder exists or something is registered for it.
+ * A shared folder such as ~/.agents/skills does not prove Cursor or Gemini CLI is installed.
+ */
+export function detectAgents(
+  targets: TargetInfo[],
+  rowCells: Array<Record<string, AgentCell>>,
+  showAll = false,
+): AgentDef[] {
+  if (showAll) return KNOWN_AGENTS;
+  const ids = new Set<string>();
+  for (const t of targets) {
+    const r = readersOf(t);
+    if (t.detected && r.size === 1) ids.add([...r][0]);
+  }
+  for (const cells of rowCells) {
+    for (const [id, cell] of Object.entries(cells)) {
+      // A local copy in a shared folder lists every possible reader; only count real installs.
+      if (cell.staticTone !== 'local') ids.add(id);
+    }
+  }
   const known = KNOWN_AGENTS.filter((a) => ids.has(a.id));
   const extra = [...ids]
-    .filter((id) => !KNOWN_AGENTS.some((a) => a.id === id) && used.has(id))
+    .filter((id) => !KNOWN_AGENTS.some((a) => a.id === id))
     .sort()
     .map((id) => ({ id, label: id }));
   return [...known, ...extra];
-}
-
-const STATUS_RANK: Record<CapabilityStatus, number> = { risk: 0, broken: 1, drift: 2, ok: 3 };
-
-export function needsAttention(row: CapabilityRow): boolean {
-  return row.status !== 'ok';
-}
-
-export function buildCapabilities(
-  snapshot: WorkbenchSnapshot | null,
-  mcp: McpDiscoveryResult | null,
-): CapabilityModel {
-  const targets = snapshot?.targets ?? [];
-  const rows = [
-    ...normalizeWorkbenchRows(snapshot).map((r) => skillRow(r, targets)),
-    ...mcpRows(mcp?.servers ?? []),
-  ].sort(
-    (a, b) =>
-      a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }) ||
-      a.kind.localeCompare(b.kind),
-  );
-  const agents = detectedAgents(snapshot, mcp, rows);
-  // Cells for agents that are not shown (not detected) are dropped so counts stay honest.
-  const shown = new Set(agents.map((a) => a.id));
-  for (const r of rows) {
-    for (const id of Object.keys(r.cells)) if (!shown.has(id)) delete r.cells[id];
-  }
-  return { agents, rows };
-}
-
-export function compareByAttention(a: CapabilityRow, b: CapabilityRow): number {
-  return STATUS_RANK[a.status] - STATUS_RANK[b.status];
 }

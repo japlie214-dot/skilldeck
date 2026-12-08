@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { FolderGit2, Monitor, Moon, Plus, RefreshCw, Sun, Trash2, X } from 'lucide-react';
+import { FolderGit2, Monitor, Moon, Plus, RefreshCw, Sun, Trash2 } from 'lucide-react';
 import { formatElapsedSince } from '../api/cache';
 import type { HealthResponse, ProjectSummary } from '../api/types';
 
@@ -64,14 +64,20 @@ export const AppShell: React.FC<{
   const [showProjects, setShowProjects] = useState(false);
   const [projPath, setProjPath] = useState('');
   const [addingProj, setAddingProj] = useState(false);
-  const [vaultNoticeDismissed, setVaultNoticeDismissed] = useState(() => {
-    try {
-      return localStorage.getItem('skilldeck-v06-vault-notice-dismissed') === '1';
-    } catch {
-      return false;
-    }
-  });
   const prevCachedAt = useRef(cachedAt);
+  const headerRef = useRef<HTMLElement | null>(null);
+
+  // Publish the header height so sticky table headers sit right below it, even when it wraps.
+  useEffect(() => {
+    const el = headerRef.current;
+    if (!el) return;
+    const apply = () =>
+      document.documentElement.style.setProperty('--app-header-h', `${el.getBoundingClientRect().height}px`);
+    apply();
+    const ro = new ResizeObserver(apply);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
   const [justUpdated, setJustUpdated] = useState(false);
 
   useEffect(() => applyScheme(scheme), [scheme]);
@@ -93,15 +99,6 @@ export const AppShell: React.FC<{
 
   const cycleScheme = () =>
     setScheme((prev) => (prev === 'dark light' ? 'dark' : prev === 'dark' ? 'light' : 'dark light'));
-
-  const dismissVaultNotice = () => {
-    setVaultNoticeDismissed(true);
-    try {
-      localStorage.setItem('skilldeck-v06-vault-notice-dismissed', '1');
-    } catch {
-      // ignore
-    }
-  };
 
   const submitProject = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -141,7 +138,7 @@ export const AppShell: React.FC<{
       <a href="#main-content" className="visually-hidden">
         Skip to content
       </a>
-      <header className="sticky top-0 z-20 flex flex-wrap items-center gap-3 px-6 min-h-12 py-1.5 border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)]">
+      <header ref={headerRef} className="sticky top-0 z-20 flex flex-wrap items-center gap-3 px-6 min-h-12 py-1.5 border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)]">
         <span className="flex items-baseline gap-1.5 mr-2">
           <span className="text-[15px] font-semibold tracking-tight">Skilldeck</span>
           <span className="font-mono text-[11px] text-[var(--text-muted)]">v{health?.version ?? '…'}</span>
@@ -269,23 +266,6 @@ export const AppShell: React.FC<{
               ))}
             </div>
           )}
-        </div>
-      )}
-
-      {health?.legacy_vault_present && !vaultNoticeDismissed && (
-        <div className="mx-6 mt-4 px-3.5 py-2.5 rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] flex items-center justify-between gap-3 text-[12px] text-[var(--text-secondary)]">
-          <span>
-            Skilldeck only reads now. Your old <code className="font-mono">~/.skilldeck/store/</code> folder is still on disk,
-            untouched. You can delete it whenever you like.
-          </span>
-          <button
-            type="button"
-            onClick={dismissVaultNotice}
-            aria-label="Dismiss notice about the old store folder"
-            className="p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)] shrink-0"
-          >
-            <X size={14} strokeWidth={1.5} aria-hidden="true" />
-          </button>
         </div>
       )}
 

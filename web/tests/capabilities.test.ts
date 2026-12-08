@@ -1,9 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { agentIdOf, buildCapabilities, needsAttention } from '../src/api/capabilities.ts';
+import {
+  agentCellsForRow,
+  agentFolders,
+  agentHomeTarget,
+  agentIdOf,
+  detectAgents,
+} from '../src/api/capabilities.ts';
+import { groupUnifiedRows, mcpToUnifiedRows, normalizeWorkbenchRows } from '../src/api/grouping.ts';
 import type {
   IndependentSkillEntry,
-  McpDiscoveryResult,
   McpServerEntry,
   PluginSkillEntry,
   TargetInfo,
@@ -125,11 +131,7 @@ function mcp(o: Partial<McpServerEntry>): McpServerEntry {
   };
 }
 
-const mcpResult = (servers: McpServerEntry[]): McpDiscoveryResult => ({
-  servers,
-  scanned_sources: [],
-  warnings: [],
-});
+const servers = (list: McpServerEntry[]) => ({ servers: list, scanned_sources: [], warnings: [] });
 
 test('maps harness and runtime ids onto agents', () => {
   assert.equal(agentIdOf('claude-desktop-code'), 'claude-code');
@@ -137,74 +139,81 @@ test('maps harness and runtime ids onto agents', () => {
   assert.equal(agentIdOf('claude-desktop'), 'claude-desktop');
 });
 
-test('a local skill is usable by the agents that read its folder; undetected agents get no column', () => {
-  const m = buildCapabilities(snapshot([local({})], []), null);
-  const row = m.rows.find((r) => r.name === 'watch')!;
-  assert.deepEqual(row.cells, { 'claude-code': 'yes' });
-  const ids = m.agents.map((a) => a.id);
-  assert.ok(ids.includes('claude-code') && ids.includes('antigravity'));
-  // Negative: the shared ~/.agents folder alone must not invent Cursor / Gemini CLI / Amp columns,
-  // and Cursor (which also reads ~/.claude/skills) is not detected, so it gets no cell.
-  for (const absent of ['cursor', 'gemini-cli', 'amp', 'codex', 'claude-desktop']) {
-    assert.ok(!ids.includes(absent), `${absent} should not be a column`);
-  }
-  assert.equal(row.status, 'ok');
-  assert.equal(needsAttention(row), false);
+test('a local skill shows its version label for every agent that reads its folder', () => {
+  const [row] = normalizeWorkbenchRows(snapshot([local({ declared_version: '1.2.0' })], []));
+  const cells = agentCellsForRow(row, TARGETS);
+  assert.equal(cells['claude-code'].staticLabel, 'v1.2.0');
+  assert.equal(cells['claude-code'].staticTone, 'local');
+  // Cursor also reads ~/.claude/skills, so the copy is visible to it if Cursor is installed.
+  assert.ok(cells.cursor);
 });
 
-test('same skill across agents with different content is one row marked as differing', () => {
-  const m = buildCapabilities(
-    snapshot([local({})], [plugin({ content_hash: 'sha256:bbb' })]),
-    null,
+test('agent columns come from an agent’s own folder or a real install, never a shared folder', () => {
+  const rows = normalizeWorkbenchRows(snapshot([local({})], []));
+  const agents = detectAgents(TARGETS, rows.map((r) => agentCellsForRow(r, TARGETS))).map((a) => a.id);
+  assert.deepEqual(agents, ['claude-code', 'antigravity']);
+  // Negative: ~/.agents/skills existing must not invent Codex, Cursor, Gemini CLI or Amp columns,
+  // and a local copy readable by Cursor must not make Cursor appear.
+  for (const absent of ['codex', 'cursor', 'gemini-cli', 'amp']) assert.ok(!agents.includes(absent));
+  assert.equal(detectAgents(TARGETS, [], true).length, 9, 'showing all agents lists every known one');
+});
+
+test('disabled and built-in copies are labelled, and duplicates per agent are counted', () => {
+  const [row] = normalizeWorkbenchRows(
+    snapshot([], [plugin({ enabled: false }), plugin({ plugin_id: 'antigravity-builtin', plugin_name: 'antigravity-builtin' })]),
   );
-  const rows = m.rows.filter((r) => r.kind === 'skill' && r.name === 'watch');
-  assert.equal(rows.length, 1);
-  assert.deepEqual(rows[0].cells, { 'claude-code': 'differs', antigravity: 'differs' });
-  assert.equal(rows[0].status, 'drift');
+  const cell = agentCellsForRow(row, TARGETS).antigravity;
+  assert.equal(cell.staticLabel, 'built-in', 'an active copy wins the label over a disabled one');
+  assert.equal(cell.count, 2);
 });
 
-test('a disabled plugin copy shows as off, and high risk is flagged', () => {
-  const m = buildCapabilities(
-    snapshot([], [plugin({ enabled: false, risk_grade: 'high', findings: [{ message: 'pipes curl into sh' }] as never })]),
-    null,
-  );
-  const row = m.rows.find((r) => r.name === 'watch')!;
-  assert.deepEqual(row.cells, { antigravity: 'off' });
-  assert.equal(row.status, 'risk');
-  assert.match(row.attention ?? '', /pipes curl into sh/);
-});
-
-test('MCP servers group by name across agents; different launch commands are flagged', () => {
-  const m = buildCapabilities(
-    snapshot([], []),
-    mcpResult([
+test('MCP servers become one row per name, with launch differences flagged like a content diff', () => {
+  const rows = mcpToUnifiedRows(
+    servers([
       mcp({}),
-      mcp({ runtime: 'antigravity-cli', command: 'C:/py/Scripts/browser-use.exe' }),
+      mcp({ runtime: 'antigravity-cli', runtime_label: 'Antigravity CLI', command: 'C:/py/Scripts/browser-use.exe' }),
       mcp({ name: 'powerpoint', runtime: 'claude-code', command: 'python', args: ['server.py'] }),
       mcp({ name: 'powerpoint', command: 'python', args: ['server.py'] }),
-      mcp({ name: 'cua_repl', runtime: 'codex', enabled: false, command: 'x.exe', args: [] }),
+      mcp({ name: 'cua_repl', runtime: 'codex', enabled: false }),
     ]),
   );
-  const bu = m.rows.find((r) => r.name === 'browser-use')!;
+  const bu = rows.find((r) => r.slug === 'browser-use')!;
   assert.equal(bu.kind, 'mcp');
-  assert.deepEqual(bu.cells, { 'claude-desktop': 'differs', antigravity: 'differs' });
-  assert.equal(bu.status, 'drift');
-  const pp = m.rows.find((r) => r.name === 'powerpoint')!;
-  assert.deepEqual(pp.cells, { 'claude-code': 'yes', 'claude-desktop': 'yes' });
-  assert.equal(pp.status, 'ok');
-  const cua = m.rows.find((r) => r.name === 'cua_repl')!;
-  assert.deepEqual(cua.cells, { codex: 'off' });
-  // Agents seen only through MCP registrations still get a column.
-  const ids = m.agents.map((a) => a.id);
-  assert.ok(ids.includes('claude-desktop') && ids.includes('codex'));
+  assert.equal(bu.originLabel, 'MCP server');
+  assert.equal(bu.hasHashDivergence, true);
+  assert.equal(bu.copyCount, 2);
+  assert.deepEqual(Object.keys(agentCellsForRow(bu, TARGETS)).sort(), ['antigravity', 'claude-desktop']);
+  assert.equal(rows.find((r) => r.slug === 'powerpoint')!.hasHashDivergence, false);
+  assert.equal(agentCellsForRow(rows.find((r) => r.slug === 'cua_repl')!, TARGETS).codex.staticLabel, 'disabled');
 });
 
-test('an MCP server whose binary is gone is broken; a skill and MCP server with one name stay separate', () => {
-  const m = buildCapabilities(
-    snapshot([local({ slug: 'coom', display_name: 'coom' })], []),
-    mcpResult([mcp({ name: 'coom', command_found: false })]),
-  );
-  const coom = m.rows.filter((r) => r.name === 'coom');
-  assert.deepEqual(coom.map((r) => r.kind).sort(), ['mcp', 'skill']);
-  assert.equal(coom.find((r) => r.kind === 'mcp')!.status, 'broken');
+test('MCP rows join grouping and custom groups; a skill and MCP server with one name stay separate', () => {
+  const rows = [
+    ...normalizeWorkbenchRows(snapshot([local({ slug: 'coom', display_name: 'coom' })], [])),
+    ...mcpToUnifiedRows(servers([mcp({ name: 'coom' })]), [
+      { item_key: 'mcp:coom', group_name: 'Coordination', color_key: null } as never,
+    ]),
+  ];
+  assert.deepEqual(rows.filter((r) => r.slug === 'coom').map((r) => r.kind).sort(), ['local', 'mcp']);
+  const byPlugin = groupUnifiedRows(rows, 'plugin').map((b) => b.label);
+  assert.equal(byPlugin.at(-1), 'MCP servers', 'MCP servers get their own bucket, listed last');
+  const mine = groupUnifiedRows(rows, 'custom');
+  assert.ok(mine.find((b) => b.label === 'Coordination')?.rows.some((r) => r.kind === 'mcp'));
+});
+
+test('grouping by risk files MCP servers under "not scanned", never under a grade', () => {
+  const rows = [
+    ...normalizeWorkbenchRows(snapshot([local({})], [])),
+    ...mcpToUnifiedRows(servers([mcp({})])),
+  ];
+  const buckets = groupUnifiedRows(rows, 'risk');
+  assert.deepEqual(buckets.map((b) => b.label), ['clean', 'not scanned']);
+  assert.ok(buckets[1].rows.every((r) => r.kind === 'mcp'));
+  assert.ok(buckets[0].rows.every((r) => r.kind !== 'mcp'), 'no MCP row in the clean group');
+});
+
+test('column helpers: an agent’s own folder and every folder it reads', () => {
+  assert.equal(agentHomeTarget(TARGETS, 'claude-code')?.def.id, 'claude');
+  assert.equal(agentHomeTarget(TARGETS, 'codex'), null, 'Codex has no folder of its own');
+  assert.deepEqual(agentFolders(TARGETS, 'cursor').sort(), ['~/claude/skills', '~/cursor/skills', '~/universal_agents/skills']);
 });

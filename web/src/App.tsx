@@ -1,13 +1,12 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from './api/client';
 import { loadCachedWorkbench, saveCachedWorkbench } from './api/cache';
-import { buildCapabilities } from './api/capabilities';
 import type { UnifiedSkillRow } from './api/grouping';
 import type { McpDiscoveryResult, WorkbenchSnapshot } from './api/types';
 import { AppShell, type PageId } from './components/AppShell';
-import { CapabilitiesView } from './views/CapabilitiesView';
 import { InspectorView, type InspectTarget } from './views/InspectorView';
 import { MarketplacesPanel } from './views/MarketplacesPanel';
+import { MatrixView } from './views/MatrixView';
 import { QuarantineView } from './views/QuarantineView';
 import { SecurityView } from './views/SecurityView';
 
@@ -258,8 +257,6 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('keydown', onKey);
   }, [handleBackgroundRefresh]);
 
-  const model = useMemo(() => buildCapabilities(workbench, mcp), [workbench, mcp]);
-
   return (
     <AppShell
       health={workbench?.health ?? null}
@@ -280,12 +277,16 @@ export const App: React.FC = () => {
       statusMessage={statusMessage}
     >
       {page === 'capabilities' ? (
-        <CapabilitiesView
-          model={model}
-          loading={!workbench || workbench.refreshing || !mcp}
-          warnings={mcp?.warnings ?? []}
-          onOpenFiles={(skill) => openSkillInspector(skill)}
-          onVet={() => changePage('vet')}
+        <MatrixView
+          workbench={workbench}
+          mcp={mcp}
+          onRefresh={() => loadWorkbench(true)}
+          onInspectSkill={openSkillInspector}
+          onGoQuarantine={() => {
+            changePage('vet');
+            window.setTimeout(() => document.getElementById('ingest-source')?.focus(), 50);
+          }}
+          onNotify={notify}
         />
       ) : (
         <div className="flex flex-col gap-10 pb-12 max-w-[1400px]">

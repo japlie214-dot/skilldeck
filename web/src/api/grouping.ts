@@ -1,6 +1,8 @@
 import type {
   IndependentSkillEntry,
   PluginBundleEntry,
+  McpDiscoveryResult,
+  McpServerEntry,
   PluginSkillEntry,
   RiskGrade,
   SecurityFinding,
@@ -17,7 +19,7 @@ export type GroupByMode =
   | 'risk'
   | 'none';
 
-export type SkillOriginKind = 'local' | 'plugin' | 'builtin';
+export type SkillOriginKind = 'local' | 'plugin' | 'builtin' | 'mcp';
 
 const LEGACY_TOKEN_TO_HEX: Record<string, string> = {
   violet: '#8b5cf6',
@@ -54,6 +56,7 @@ const ORIGIN_HEX: Record<string, string> = {
   'Independent + Plugin': '#06b6d4',
   Plugin: '#3b82f6',
   'Built-in': '#8b5cf6',
+  'MCP server': '#14b8a6',
 };
 
 const RISK_HEX: Record<string, string> = {
@@ -62,6 +65,7 @@ const RISK_HEX: Record<string, string> = {
   medium: '#f59e0b',
   high: '#f97316',
   critical: '#ef4444',
+  'not scanned': '#94a3b8',
 };
 
 export function resolveHexColor(colorKey: string | null | undefined, fallbackLabel = ''): string {
@@ -179,6 +183,8 @@ export interface UnifiedSkillRow {
   copies: SkillSourceCopy[];
   independentEntries: IndependentSkillEntry[];
   pluginEntries: PluginSkillEntry[];
+  /** Set only for MCP server rows: every registration of this server across agents. */
+  mcpEntries?: McpServerEntry[];
 }
 
 export const RUNTIME_DISPLAY: Record<string, string> = {
@@ -195,6 +201,7 @@ const ORIGIN_PRIORITY: Record<SkillOriginKind, number> = {
   local: 0,
   plugin: 1,
   builtin: 2,
+  mcp: 3,
 };
 
 const RISK_RANK: Record<RiskGrade, number> = {
@@ -268,6 +275,7 @@ function formatMergedOriginLabel(origins: SkillOriginKind[]): string {
   if (hasLocal && (hasPlugin || hasBuiltin)) return 'Independent + Plugin';
   if (hasLocal) return 'Independent';
   if (hasPlugin) return 'Plugin';
+  if (origins.includes('mcp')) return 'MCP server';
   return 'Built-in';
 }
 
@@ -580,6 +588,71 @@ export function normalizeWorkbenchRows(snapshot: WorkbenchSnapshot | null): Unif
     .sort(compareUnifiedRowsAlpha);
 }
 
+function mcpLaunchLine(e: McpServerEntry): string {
+  return e.command ? [e.command, ...e.args].join(' ') : (e.url ?? '');
+}
+
+/**
+ * MCP servers as first-class inventory rows: one row per server name across every agent,
+ * so grouping, custom groups, filters and badges work exactly as they do for skills.
+ * `hasHashDivergence` means the agents launch it differently (different command or args).
+ */
+export function mcpToUnifiedRows(
+  mcp: McpDiscoveryResult | null,
+  groups: SkillGroupRecord[] = [],
+): UnifiedSkillRow[] {
+  const byName = new Map<string, McpServerEntry[]>();
+  for (const e of mcp?.servers ?? []) {
+    const k = e.name.toLowerCase();
+    byName.set(k, [...(byName.get(k) ?? []), e]);
+  }
+  const groupMap = new Map(groups.map((g) => [g.item_key, g]));
+  return [...byName.entries()]
+    .map(([k, list]) => {
+      const first = list[0];
+      const itemKey = `mcp:${k}`;
+      const grp = groupMap.get(itemKey);
+      const launches = new Set(list.map(mcpLaunchLine));
+      const versions = [...new Set(list.map((e) => e.version).filter((v): v is string => Boolean(v)))];
+      const runtimeLabels = [...new Set(list.map((e) => e.runtime_label))];
+      const baseName = first.command ? (first.command.split(/[\\/]/).pop() ?? first.command) : (first.url ?? '');
+      const scopes = new Set(list.map((e) => e.scope));
+      const row: UnifiedSkillRow = {
+        itemKey,
+        sourceKeys: [itemKey],
+        kind: 'mcp',
+        origins: ['mcp'],
+        originLabel: 'MCP server',
+        slug: first.name,
+        displayName: first.name,
+        description: `${first.transport} server · ${baseName}`,
+        creator: scopes.has('extension') ? 'Desktop extension' : scopes.has('project') ? 'Project config' : 'Agent config',
+        runtimeLabel: runtimeLabels.join(', '),
+        declaredVersion: versions.length === 1 ? versions[0] : versions.length > 1 ? versions.join(' / ') : null,
+        copyCount: list.length,
+        hasVersionDrift: versions.length > 1,
+        hasHashDivergence: launches.size > 1,
+        pluginGroupName: null,
+        pluginBundles: [],
+        customGroup: grp?.group_name ?? null,
+        customColorHex: grp ? resolveHexColor(grp.color_key, grp.group_name) : null,
+        descriptionChars: 0,
+        bodyTokensEst: 0,
+        riskGrade: 'clean',
+        findings: [],
+        primaryPath: null,
+        overlapWarnings: [],
+        targetCells: {},
+        copies: [],
+        independentEntries: [],
+        pluginEntries: [],
+        mcpEntries: list,
+      };
+      return row;
+    })
+    .sort(compareUnifiedRowsAlpha);
+}
+
 export function compareUnifiedRowsAlpha(a: UnifiedSkillRow, b: UnifiedSkillRow): number {
   return (
     a.slug.localeCompare(b.slug, undefined, { sensitivity: 'base' }) ||
@@ -608,6 +681,7 @@ function colorForBucket(
     return explicit ?? CONTRAST_CANDIDATES[fallbackIndex % CONTRAST_CANDIDATES.length];
   }
   if (mode === 'plugin' && label === 'Independent Skills') return '#f59e0b';
+  if (mode === 'plugin' && label === 'MCP servers') return ORIGIN_HEX['MCP server'];
   if (mode === 'origin') return ORIGIN_HEX[label] ?? hashPaletteHex(label);
   if (mode === 'risk') return RISK_HEX[label] ?? hashPaletteHex(label);
   return CONTRAST_CANDIDATES[fallbackIndex % CONTRAST_CANDIDATES.length];
@@ -633,7 +707,7 @@ export function groupUnifiedRows(rows: UnifiedSkillRow[], mode: GroupByMode): Sk
         key = r.customGroup || 'Ungrouped';
         break;
       case 'plugin':
-        key = r.pluginGroupName || 'Independent Skills';
+        key = r.pluginGroupName || (r.kind === 'mcp' ? 'MCP servers' : 'Independent Skills');
         break;
       case 'creator':
         key = r.creator || 'Unknown';
@@ -645,7 +719,8 @@ export function groupUnifiedRows(rows: UnifiedSkillRow[], mode: GroupByMode): Sk
         key = r.runtimeLabel;
         break;
       case 'risk':
-        key = r.riskGrade;
+        // MCP servers are not scanned; never file them under a grade they were not given.
+        key = r.kind === 'mcp' ? 'not scanned' : r.riskGrade;
         break;
     }
     const list = buckets.get(key) ?? [];
@@ -658,6 +733,8 @@ export function groupUnifiedRows(rows: UnifiedSkillRow[], mode: GroupByMode): Sk
     if (aKey === 'Ungrouped') return 1;
     if (bKey === 'Ungrouped') return -1;
     if (mode === 'plugin') {
+      if (aKey === 'MCP servers') return 1;
+      if (bKey === 'MCP servers') return -1;
       if (aKey === 'Independent Skills') return 1;
       if (bKey === 'Independent Skills') return -1;
       if (aKey === 'antigravity-builtin') return 1;
@@ -671,6 +748,7 @@ export function groupUnifiedRows(rows: UnifiedSkillRow[], mode: GroupByMode): Sk
         medium: 2,
         low: 3,
         clean: 4,
+        'not scanned': 5,
       };
       return (order[aKey] ?? 9) - (order[bKey] ?? 9);
     }
@@ -680,6 +758,7 @@ export function groupUnifiedRows(rows: UnifiedSkillRow[], mode: GroupByMode): Sk
         Independent: 1,
         Plugin: 2,
         'Built-in': 3,
+        'MCP server': 4,
       };
       return (order[aKey] ?? 9) - (order[bKey] ?? 9);
     }
