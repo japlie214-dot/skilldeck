@@ -6,12 +6,18 @@ import type { WorkbenchSnapshot } from './api/types';
 import { AppShell } from './components/AppShell';
 import { InspectorView, type InspectTarget } from './views/InspectorView';
 import { MatrixView } from './views/MatrixView';
+import { McpView } from './views/McpView';
 import { QuarantineView } from './views/QuarantineView';
 import { SecurityView } from './views/SecurityView';
 
 function parseRoute(): { anchor: string | null } {
   const hash = window.location.hash.replace(/^#/, '');
-  if (hash === 'section-inventory' || hash === 'section-security' || hash === 'section-quarantine') {
+  if (
+    hash === 'section-inventory' ||
+    hash === 'section-mcp' ||
+    hash === 'section-security' ||
+    hash === 'section-quarantine'
+  ) {
     return { anchor: hash };
   }
   const path = window.location.pathname;
@@ -23,6 +29,7 @@ function parseRoute(): { anchor: string | null } {
 export const App: React.FC = () => {
   const initialRoute = parseRoute();
   const [inspectTarget, setInspectTarget] = useState<InspectTarget | null>(null);
+  const [mcpCount, setMcpCount] = useState(0);
   const [scope, setScope] = useState<'global' | 'project'>('global');
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
 
@@ -254,6 +261,7 @@ export const App: React.FC = () => {
       health={workbench?.health ?? null}
       totalSkillsCount={totalSkillsCount}
       securityIssueCount={securityIssueCount}
+      mcpCount={mcpCount}
       toolVersions={workbench?.tool_versions ?? []}
       projects={workbench?.projects ?? []}
       scope={scope}
@@ -282,6 +290,8 @@ export const App: React.FC = () => {
           }}
           onNotify={notify}
         />
+
+        <McpView onCount={setMcpCount} />
 
         <SecurityView
           workbench={workbench}

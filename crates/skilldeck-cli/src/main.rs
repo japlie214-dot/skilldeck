@@ -16,7 +16,7 @@ use skilldeck_sync::{
     enforce_quarantine_verdict_gate, ensure_native_cli_supported, ingest_into_quarantine,
     ingest_markdown_into_quarantine, purge_expired_quarantine, reject_quarantine_item,
     resolve_default_marketplace_plugin, resolve_marketplace_cli, run_cli_specs, run_stage1_scan,
-    run_stage2_llm_review, scan_independent_skills, scan_plugin_skills,
+    run_stage2_llm_review, scan_independent_skills, scan_mcp_servers, scan_plugin_skills,
     sync_marketplaces_from_disk, update_tools,
 };
 
@@ -84,6 +84,24 @@ enum Commands {
     Project(ProjectArgs),
     /// Native CLI Marketplace Orchestrator (`list`, `install`, `update`, `uninstall`)
     Marketplace(MarketplaceArgs),
+    /// Read-only discovery of standalone MCP servers across runtimes (secrets redacted)
+    Mcp(McpArgs),
+}
+
+#[derive(Args)]
+struct McpArgs {
+    #[command(subcommand)]
+    subcommand: McpSub,
+}
+
+#[derive(Subcommand)]
+enum McpSub {
+    /// List MCP servers registered in Claude Desktop, Claude Code, Codex, Antigravity and Gemini CLI
+    List {
+        /// Only show one runtime (`claude-desktop`, `claude-code`, `codex`, `antigravity-cli`, `gemini-cli`)
+        #[arg(long)]
+        runtime: Option<String>,
+    },
 }
 
 #[derive(Args)]
@@ -269,6 +287,7 @@ fn command_name(cmd: &Commands) -> &'static str {
         Commands::Quarantine(_) => "quarantine",
         Commands::Project(_) => "project",
         Commands::Marketplace(_) => "marketplace",
+        Commands::Mcp(_) => "mcp",
     }
 }
 
@@ -367,6 +386,48 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                         sanitize_terminal_text(&s.plugin_name),
                         sanitize_terminal_text(s.declared_version.as_deref().unwrap_or("-")),
                         s.risk_grade.as_str()
+                    );
+                }
+            }
+            Ok(ExitCode::Ok)
+        }
+        Commands::Mcp(McpArgs {
+            subcommand: McpSub::List { runtime },
+        }) => {
+            let mut result = scan_mcp_servers();
+            if let Some(ref rt) = runtime {
+                result
+                    .servers
+                    .retain(|s| s.runtime.eq_ignore_ascii_case(rt));
+            }
+            if json_mode {
+                emit_json(
+                    ExitCode::Ok,
+                    "mcp",
+                    &result,
+                    result.warnings.clone(),
+                    vec![],
+                );
+            } else {
+                println!(
+                    "Discovered {} MCP server registration(s).",
+                    result.servers.len()
+                );
+                for s in &result.servers {
+                    let target = s
+                        .command
+                        .as_deref()
+                        .map(|c| format!("{} {}", c, s.args.join(" ")))
+                        .or_else(|| s.url.clone())
+                        .unwrap_or_default();
+                    println!(
+                        "  [{:<15}] {:<22} {:<9} {:<5} {}{}",
+                        sanitize_terminal_text(&s.runtime),
+                        sanitize_terminal_text(&s.name),
+                        sanitize_terminal_text(&s.scope),
+                        sanitize_terminal_text(&s.transport),
+                        sanitize_terminal_text(target.trim()),
+                        if s.enabled { "" } else { "  (disabled)" }
                     );
                 }
             }

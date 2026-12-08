@@ -67,13 +67,20 @@ pub async fn localhost_guard(
                 .into_response();
         }
 
-        if let Some(origin) = req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        if let Some(origin) = req
+            .headers()
+            .get(header::ORIGIN)
+            .and_then(|v| v.to_str().ok())
+        {
             let allowed_origins = [
                 format!("http://127.0.0.1:{}", port),
                 format!("http://localhost:{}", port),
                 format!("http://[::1]:{}", port),
             ];
-            if !allowed_origins.iter().any(|o| o.eq_ignore_ascii_case(origin)) {
+            if !allowed_origins
+                .iter()
+                .any(|o| o.eq_ignore_ascii_case(origin))
+            {
                 return forbidden("forbidden Origin header");
             }
         }

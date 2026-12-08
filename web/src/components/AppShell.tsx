@@ -8,6 +8,7 @@ import {
   Moon,
   Plus,
   RefreshCw,
+  Server,
   ShieldAlert,
   ShieldCheck,
   Sun,
@@ -19,6 +20,7 @@ import type { HealthResponse, ProjectSummary, ToolVersionRecord } from '../api/t
 
 export type WorkbenchSectionId =
   | 'section-inventory'
+  | 'section-mcp'
   | 'section-security'
   | 'section-quarantine';
 
@@ -48,6 +50,7 @@ export const AppShell: React.FC<{
   health: HealthResponse | null;
   totalSkillsCount: number;
   securityIssueCount: number;
+  mcpCount?: number;
   toolVersions: ToolVersionRecord[];
   projects: ProjectSummary[];
   scope: 'global' | 'project';
@@ -66,6 +69,7 @@ export const AppShell: React.FC<{
   health,
   totalSkillsCount,
   securityIssueCount,
+  mcpCount = 0,
   toolVersions,
   projects,
   scope,
@@ -122,6 +126,7 @@ export const AppShell: React.FC<{
   useEffect(() => {
     const sectionIds: WorkbenchSectionId[] = [
       'section-inventory',
+      'section-mcp',
       'section-security',
       'section-quarantine',
     ];
@@ -240,6 +245,19 @@ export const AppShell: React.FC<{
               <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
                 {totalSkillsCount}
               </span>
+            </a>
+
+            <a
+              href="#section-mcp"
+              aria-current={activeSection === 'section-mcp' ? 'true' : 'false'}
+              onClick={(e) => jumpToSection(e, 'section-mcp')}
+              className={navLinkClass('section-mcp')}
+            >
+              <span className="flex items-center gap-2.5">
+                <Server size={16} strokeWidth={1.5} className="text-[var(--text-muted)]" aria-hidden="true" />
+                <span>MCP servers</span>
+              </span>
+              <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">{mcpCount}</span>
             </a>
 
             <a

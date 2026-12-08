@@ -8,6 +8,7 @@ import type {
   MarketplaceOpResponse,
   MarketplacesOverview,
   PathInspectResponse,
+  McpDiscoveryResult,
   PluginDiscoveryResult,
   ProjectSummary,
   QuarantineCompatibleResponse,
@@ -118,6 +119,7 @@ export const api = {
     request<boolean>('DELETE', `/api/v1/baselines/${encodeURIComponent(id)}`),
 
   plugins: () => request<PluginDiscoveryResult>('GET', '/api/v1/plugins'),
+  mcpServers: () => request<McpDiscoveryResult>('GET', '/api/v1/mcp-servers'),
   setSkillGroup: (item_key: string, group_name: string, color_key?: string | null) =>
     request<SkillGroupRecord>('PUT', '/api/v1/groups', {
       item_key,

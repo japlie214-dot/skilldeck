@@ -547,3 +547,27 @@ export interface WorkbenchRefreshResponse {
   started: boolean;
   cached_at: string | null;
 }
+
+export interface McpServerEntry {
+  runtime: 'claude-desktop' | 'claude-code' | 'codex' | 'antigravity-cli' | 'gemini-cli' | string;
+  runtime_label: string;
+  scope: 'user' | 'project' | 'extension' | string;
+  project_path: string | null;
+  name: string;
+  transport: string;
+  command: string | null;
+  args: string[];
+  url: string | null;
+  env_keys: string[];
+  header_keys: string[];
+  enabled: boolean;
+  command_found: boolean | null;
+  version: string | null;
+  source_file: string;
+}
+
+export interface McpDiscoveryResult {
+  servers: McpServerEntry[];
+  scanned_sources: string[];
+  warnings: string[];
+}

@@ -9,9 +9,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use skilldeck_core::{
-    AdaptersRegistry, GlobalConfig, SkillError, VaultDb, VaultLayout,
-};
+use skilldeck_core::{AdaptersRegistry, GlobalConfig, SkillError, VaultDb, VaultLayout};
 
 #[derive(Default, Clone)]
 pub struct WorkbenchCacheEntry {
@@ -29,7 +27,9 @@ pub struct WorkbenchCacheStore {
 
 pub fn workbench_cache_key(scope: &str, project_id: Option<&str>) -> String {
     match (scope, project_id) {
-        ("project", Some(pid)) if !pid.trim().is_empty() => format!("workbench:v3:project:{}", pid.trim()),
+        ("project", Some(pid)) if !pid.trim().is_empty() => {
+            format!("workbench:v3:project:{}", pid.trim())
+        }
         _ => "workbench:v3:global".to_string(),
     }
 }

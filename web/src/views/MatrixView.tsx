@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ChevronDown,
   ChevronRight,
+  Columns3,
   Layers,
   Package,
   RefreshCw,
@@ -31,6 +32,15 @@ import { SkillActionMenu, type ActionMenuAnchor } from '../components/SkillActio
 import { StatusPill, riskTone } from '../components/StatusPill';
 
 type OriginFilter = 'all' | 'local' | 'plugins' | 'diffs' | 'risks';
+
+const HARNESS_DISPLAY: Record<string, string> = {
+  'claude-code': 'Claude Code CLI',
+  'claude-desktop-code': 'Claude Desktop (Code tab)',
+};
+
+function harnessDisplayName(id: string): string {
+  return HARNESS_DISPLAY[id] ?? id;
+}
 
 export const MatrixView: React.FC<{
   workbench: WorkbenchSnapshot | null;
@@ -269,12 +279,19 @@ export const MatrixView: React.FC<{
     }
   };
 
-  const filterChips: Array<{ id: OriginFilter; label: string; count?: number }> = [
+  // `tone` matches the row badges; `alert` chips tint their count when non-zero so issues stand out.
+  const filterChips: Array<{
+    id: OriginFilter;
+    label: string;
+    count?: number;
+    tone?: string;
+    alert?: boolean;
+  }> = [
     { id: 'all', label: 'All', count: counts.all },
-    { id: 'local', label: 'Independent', count: counts.local },
-    { id: 'plugins', label: 'Plugins & Built-in', count: counts.plugins },
-    { id: 'diffs', label: 'Drifts / Diffs', count: counts.diffs },
-    { id: 'risks', label: 'Risks', count: counts.risks },
+    { id: 'local', label: 'Independent', count: counts.local, tone: 'var(--status-warn)' },
+    { id: 'plugins', label: 'Plugins & Built-in', count: counts.plugins, tone: 'var(--text-secondary)' },
+    { id: 'diffs', label: 'Drifts / Diffs', count: counts.diffs, tone: 'var(--status-modified)', alert: true },
+    { id: 'risks', label: 'Risks', count: counts.risks, tone: 'var(--status-danger)', alert: true },
   ];
 
   const groupModes: Array<{ id: GroupByMode; label: string }> = [
@@ -334,14 +351,34 @@ export const MatrixView: React.FC<{
             </kbd>
           </div>
 
+          {/* View setting: a switch, not a button, so it doesn't read as an action */}
           <button
             type="button"
+            role="switch"
+            aria-checked={showAllTargets}
             onClick={() => setShowAllTargets((v) => !v)}
-            className="h-8 px-2.5 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
+            title="Show harness columns that were not detected on this machine"
+            className="inline-flex items-center gap-2 h-8 px-1.5 text-[12px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
           >
-            {showAllTargets ? 'Hide undetected' : 'All harnesses'}
+            <Columns3 size={14} strokeWidth={1.5} aria-hidden="true" />
+            <span>Undetected harnesses</span>
+            <span
+              aria-hidden="true"
+              className={`relative inline-block w-7 h-4 rounded-full transition-colors duration-150 ${
+                showAllTargets ? 'bg-[var(--accent-primary)]' : 'bg-[var(--border-strong)]'
+              }`}
+            >
+              <span
+                className={`absolute top-0.5 w-3 h-3 rounded-full bg-[var(--bg-canvas)] transition-[left] duration-150 ${
+                  showAllTargets ? 'left-[14px]' : 'left-0.5'
+                }`}
+              />
+            </span>
           </button>
 
+          <span className="w-px h-5 bg-[var(--border-hairline)] mx-1" aria-hidden="true" />
+
+          {/* Actions */}
           <button
             type="button"
             onClick={handleToggleMarketplaces}
@@ -354,15 +391,20 @@ export const MatrixView: React.FC<{
           >
             <Store size={14} strokeWidth={1.5} aria-hidden="true" />
             <span>Marketplaces</span>
+            <ChevronDown
+              size={12}
+              aria-hidden="true"
+              className={`transition-transform duration-150 ${showMarketplaces ? 'rotate-180' : ''}`}
+            />
           </button>
 
           <button
             type="button"
             onClick={onGoQuarantine}
-            className="inline-flex items-center gap-1.5 h-8 px-3 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[13px] text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
+            className="inline-flex items-center gap-1.5 h-8 px-3 rounded-[6px] bg-[var(--accent-primary)] text-[var(--accent-primary-text)] text-[12px] font-medium hover:opacity-90"
           >
             <Upload size={14} strokeWidth={1.5} aria-hidden="true" />
-            <span>Quarantine sandbox</span>
+            <span>Import to Quarantine</span>
           </button>
         </div>
       </div>
@@ -464,24 +506,48 @@ export const MatrixView: React.FC<{
 
       {/* Filter Chips + Grouping Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3 py-1">
-        <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Skill filters">
+        <div
+          className="inline-flex flex-wrap items-center gap-0.5 p-0.5 rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)]"
+          role="group"
+          aria-label="Skill filters"
+        >
           {filterChips.map((c) => {
             const active = filter === c.id;
+            const hot = c.alert && (c.count ?? 0) > 0;
             return (
               <button
                 key={c.id}
                 type="button"
                 onClick={() => setFilter(c.id)}
                 aria-pressed={active}
-                className={`h-7 px-2.5 rounded-[6px] text-[12px] border transition-colors duration-150 tabular-nums ${
+                className={`inline-flex items-center gap-1.5 h-7 px-2.5 rounded-[6px] text-[12px] transition-colors duration-150 tabular-nums ${
                   active
-                    ? 'bg-[var(--bg-raised)] border-[var(--border-strong)] text-[var(--text-primary)] font-medium'
-                    : 'bg-transparent border-[var(--border-hairline)] text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                    ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] font-medium shadow-[0_0_0_1px_var(--border-strong)]'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-raised)]'
                 }`}
               >
-                {c.label}
+                {c.tone && (
+                  <span
+                    aria-hidden="true"
+                    className="w-1.5 h-1.5 rounded-full shrink-0"
+                    style={{ background: c.tone }}
+                  />
+                )}
+                <span>{c.label}</span>
                 {c.count !== undefined && (
-                  <span className="ml-1 font-mono text-[11px] opacity-75">{c.count}</span>
+                  <span
+                    className="font-mono text-[11px] px-1 rounded-[4px]"
+                    style={
+                      hot
+                        ? {
+                            color: c.tone,
+                            background: `color-mix(in srgb, ${c.tone} 16%, transparent)`,
+                          }
+                        : { opacity: 0.7 }
+                    }
+                  >
+                    {c.count}
+                  </span>
                 )}
               </button>
             );
@@ -493,24 +559,26 @@ export const MatrixView: React.FC<{
             <Layers size={12} strokeWidth={1.5} aria-hidden="true" />
             <span>Group:</span>
           </span>
-          {groupModes.map((m) => {
-            const active = groupBy === m.id;
-            return (
-              <button
-                key={m.id}
-                type="button"
-                aria-pressed={active}
-                onClick={() => setGroupBy(m.id)}
-                className={`h-7 px-2.5 rounded-[6px] text-[12px] border transition-colors duration-150 ${
-                  active
-                    ? 'bg-[var(--accent-primary)] border-[var(--accent-primary)] text-[var(--accent-primary-text)] font-medium'
-                    : 'bg-[var(--bg-surface)] border-[var(--border-hairline)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                }`}
-              >
-                {m.label}
-              </button>
-            );
-          })}
+          <span className="inline-flex flex-wrap items-center gap-0.5 p-0.5 rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)]">
+            {groupModes.map((m) => {
+              const active = groupBy === m.id;
+              return (
+                <button
+                  key={m.id}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => setGroupBy(m.id)}
+                  className={`h-7 px-2.5 rounded-[6px] text-[12px] transition-colors duration-150 ${
+                    active
+                      ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] font-medium shadow-[0_0_0_1px_var(--border-strong)]'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-raised)]'
+                  }`}
+                >
+                  {m.label}
+                </button>
+              );
+            })}
+          </span>
         </div>
       </div>
 
@@ -585,6 +653,13 @@ export const MatrixView: React.FC<{
                         <span className="font-mono text-[10px] text-[var(--text-muted)]">missing</span>
                       )}
                     </div>
+                    <span
+                      className="font-mono text-[10px] text-[var(--text-muted)] truncate"
+                      title={`Skills folder ${t.resolved_global_dir}
+Read by: ${t.def.harnesses.map(harnessDisplayName).join(', ')}`}
+                    >
+                      {t.def.global_dir}
+                    </span>
                     <BudgetBar used={t.budget.used_chars} max={t.budget.budget_chars} />
                   </div>
                 </th>

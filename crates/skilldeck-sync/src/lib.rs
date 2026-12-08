@@ -5,6 +5,7 @@ pub mod ingest;
 pub mod inventory;
 pub mod llm_review;
 pub mod marketplace;
+pub mod mcp;
 pub mod pipeline;
 pub mod plugins;
 pub mod tools;
@@ -40,6 +41,10 @@ pub use marketplace::{
     enforce_quarantine_verdict_gate, ensure_native_cli_supported, execute_cli_spec,
     list_harness_capabilities, resolve_default_marketplace_plugin, resolve_marketplace_cli,
     run_cli_specs, sync_marketplaces_from_disk,
+};
+pub use mcp::{
+    McpDiscoveryResult, McpRoots, McpServerEntry, redact_args, redact_url, scan_mcp_servers,
+    scan_mcp_servers_with_roots,
 };
 pub use pipeline::{
     EngineRunStatus, Stage1ScanOutcome, TargetShape, detect_target_shape, run_stage1_scan,

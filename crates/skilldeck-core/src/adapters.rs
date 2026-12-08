@@ -113,7 +113,7 @@ impl AdaptersRegistry {
         vec![
             TargetDef {
                 id: "claude".into(),
-                label: "Claude Code / Desktop".into(),
+                label: "Claude Code".into(),
                 harnesses: vec!["claude-code".into(), "claude-desktop-code".into()],
                 env_root: Some("CLAUDE_CONFIG_DIR".into()),
                 global_dir: "~/.claude/skills".into(),

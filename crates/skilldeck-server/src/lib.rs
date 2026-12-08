@@ -499,7 +499,10 @@ mod tests {
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
-            assert!(completed, "background workbench refresh must finish cleanly");
+            assert!(
+                completed,
+                "background workbench refresh must finish cleanly"
+            );
         }
 
         // Simulate fresh server restart reading the SQLite cache
@@ -588,7 +591,9 @@ mod tests {
                     .header(header::CONTENT_TYPE, "application/json")
                     .header(header::ORIGIN, "http://127.0.0.1:3847")
                     .header("x-skilldeck-client", "ui")
-                    .body(Body::from(r#"{"item_key":"vault:demo-skill","group_name":"   "}"#))
+                    .body(Body::from(
+                        r#"{"item_key":"vault:demo-skill","group_name":"   "}"#,
+                    ))
                     .unwrap(),
             )
             .await
@@ -654,7 +659,11 @@ mod tests {
         // 4. Negative: inspect arbitrary non-skill path -> 409 CONFLICT (BlockedByPolicy)
         let outside = tmp.path().join("outside-secret");
         std::fs::create_dir_all(&outside).unwrap();
-        std::fs::write(outside.join("SKILL.md"), "---\nname: x\ndescription: y\n---\n").unwrap();
+        std::fs::write(
+            outside.join("SKILL.md"),
+            "---\nname: x\ndescription: y\n---\n",
+        )
+        .unwrap();
         let outside_uri = format!(
             "/api/v1/inspect?path={}",
             outside.to_string_lossy().replace('\\', "/")
@@ -932,7 +941,10 @@ mod tests {
         let init_json: serde_json::Value = serde_json::from_slice(&init_bytes).unwrap();
         assert_eq!(init_json["data"]["config"]["mode"], "off");
         assert_eq!(init_json["data"]["config"]["reasoning_effort"], "medium");
-        assert_eq!(init_json["data"]["cli_harnesses"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            init_json["data"]["cli_harnesses"].as_array().unwrap().len(),
+            3
+        );
 
         // Negative: invalid reasoning_effort -> 400 BAD_REQUEST
         let invalid = app
@@ -1069,7 +1081,12 @@ mod tests {
             "expected markdown quarantine source_hint to point to src/staged dir, got: {}",
             source_hint
         );
-        assert!(!comp_json["data"]["compatible_harnesses"].as_array().unwrap().is_empty());
+        assert!(
+            !comp_json["data"]["compatible_harnesses"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
 
         // 3. Negative: POST /api/v1/marketplace/install blocked for REJECT quarantine item -> 409 CONFLICT
         let rejected = app

@@ -25,21 +25,19 @@ use skilldeck_lint::{
 use skilldeck_sync::{
     ApiProviderOption, CliHarnessStatus, CompatibleHarnessOption, DirectoryDiff,
     IndependentDiscoveryResult, IngestOutcome, IngestRequest, LlmVerdictReport,
-    MarketplaceOpResponse, MarketplacesOverview, PluginDiscoveryResult, QuarantineDetail,
-    Stage1ScanOutcome, ToolsOverview, build_install_commands, build_tools_overview,
-    build_uninstall_command, build_update_commands, check_tool_versions,
+    MarketplaceOpResponse, MarketplacesOverview, McpDiscoveryResult, PluginDiscoveryResult,
+    QuarantineDetail, Stage1ScanOutcome, ToolsOverview, build_install_commands,
+    build_tools_overview, build_uninstall_command, build_update_commands, check_tool_versions,
     collect_regular_files_sorted, detect_api_providers, detect_cli_harnesses,
     detect_compatible_harnesses, diff_skill_dirs, enforce_quarantine_verdict_gate,
     ensure_native_cli_supported, get_quarantine_detail, ingest_into_quarantine,
     ingest_markdown_into_quarantine, purge_expired_quarantine, reject_quarantine_item,
     resolve_default_marketplace_plugin, resolve_marketplace_cli, run_cli_specs, run_stage1_scan,
-    run_stage2_llm_review, scan_independent_skills, scan_plugin_skills,
+    run_stage2_llm_review, scan_independent_skills, scan_mcp_servers, scan_plugin_skills,
     sync_marketplaces_from_disk, update_tools,
 };
 
-use crate::state::{
-    ApiEnvelope, ApiError, AppState, ok_json, run_blocking, workbench_cache_key,
-};
+use crate::state::{ApiEnvelope, ApiError, AppState, ok_json, run_blocking, workbench_cache_key};
 
 pub fn api_router() -> Router<AppState> {
     Router::new()
@@ -56,7 +54,10 @@ pub fn api_router() -> Router<AppState> {
         .route("/api/v1/quarantine", get(list_quarantine))
         .route("/api/v1/quarantine/ingest", post(post_quarantine_ingest))
         .route("/api/v1/quarantine/git", post(post_quarantine_git))
-        .route("/api/v1/quarantine/markdown", post(post_quarantine_markdown))
+        .route(
+            "/api/v1/quarantine/markdown",
+            post(post_quarantine_markdown),
+        )
         .route("/api/v1/quarantine/purge", post(post_quarantine_purge))
         .route(
             "/api/v1/quarantine/{id}",
@@ -71,7 +72,10 @@ pub fn api_router() -> Router<AppState> {
             get(get_quarantine_compatible),
         )
         .route("/api/v1/marketplaces", get(get_marketplaces))
-        .route("/api/v1/marketplace/install", post(post_marketplace_install))
+        .route(
+            "/api/v1/marketplace/install",
+            post(post_marketplace_install),
+        )
         .route("/api/v1/marketplace/update", post(post_marketplace_update))
         .route(
             "/api/v1/marketplace/uninstall",
@@ -91,6 +95,7 @@ pub fn api_router() -> Router<AppState> {
             get(get_llm_settings).put(put_llm_settings),
         )
         .route("/api/v1/plugins", get(list_plugins))
+        .route("/api/v1/mcp-servers", get(list_mcp_servers))
         .route("/api/v1/activity", get(list_activity))
 }
 
@@ -852,7 +857,10 @@ fn cache_allows_dir(p: &WorkbenchPayload, norm_cand: &str) -> bool {
         .any(|i| normalize_path_key(std::path::Path::new(&i.path)) == norm_cand)
 }
 
-fn is_allowed_skill_dir(state: &AppState, candidate: &std::path::Path) -> Result<PathBuf, SkillError> {
+fn is_allowed_skill_dir(
+    state: &AppState,
+    candidate: &std::path::Path,
+) -> Result<PathBuf, SkillError> {
     let norm_cand = normalize_path_key(candidate);
     if let Ok(cache) = state.workbench_cache.lock() {
         for entry in cache.entries.values() {
@@ -976,15 +984,14 @@ async fn inspect_skill_path(
             .copied();
 
         let norm_dir = normalize_path_key(&dir);
-        let is_known_bundle = manifest_rel.is_some()
-            || files.iter().any(|f| f.rel_path.ends_with("/SKILL.md"))
-            || {
+        let is_known_bundle =
+            manifest_rel.is_some() || files.iter().any(|f| f.rel_path.ends_with("/SKILL.md")) || {
                 let db = st.db.lock().expect("db mutex");
                 scan_plugin_skills(&db, &st.layout)
                     .map(|p| {
-                        p.bundles
-                            .iter()
-                            .any(|b| normalize_path_key(std::path::Path::new(&b.root_path)) == norm_dir)
+                        p.bundles.iter().any(|b| {
+                            normalize_path_key(std::path::Path::new(&b.root_path)) == norm_dir
+                        })
                     })
                     .unwrap_or(false)
             };
@@ -1054,9 +1061,15 @@ async fn inspect_skill_path(
         }
 
         let mut metadata = BTreeMap::new();
-        metadata.insert("author".into(), skilldeck_core::YamlValue::String(creator.clone()));
+        metadata.insert(
+            "author".into(),
+            skilldeck_core::YamlValue::String(creator.clone()),
+        );
         if let Some(ver) = &declared_version {
-            metadata.insert("version".into(), skilldeck_core::YamlValue::String(ver.clone()));
+            metadata.insert(
+                "version".into(),
+                skilldeck_core::YamlValue::String(ver.clone()),
+            );
         }
 
         let skill_paths: Vec<&str> = files
@@ -1121,7 +1134,10 @@ async fn inspect_skill_file(
         let dir = is_allowed_skill_dir(&st, std::path::Path::new(&q.path))?;
         let full = dir.join(&rel);
         if !full.is_file() {
-            return Err(SkillError::NotFound(format!("file '{}' not found", rel_display)));
+            return Err(SkillError::NotFound(format!(
+                "file '{}' not found",
+                rel_display
+            )));
         }
         let content = std::fs::read_to_string(&full)
             .map_err(|e| SkillError::InvalidArgs(format!("file is not valid UTF-8 text: {}", e)))?;
@@ -1273,7 +1289,10 @@ async fn get_quarantine_file(
         }
         let abs = st.layout.resolve_quarantine_content_dir(&id).join(&rel);
         if !abs.is_file() {
-            return Err(SkillError::NotFound(format!("quarantine file '{}'", rel_path)));
+            return Err(SkillError::NotFound(format!(
+                "quarantine file '{}'",
+                rel_path
+            )));
         }
         let content = std::fs::read_to_string(&abs)
             .map_err(|e| SkillError::InvalidArgs(format!("file is not UTF-8 text: {}", e)))?;
@@ -1450,6 +1469,11 @@ async fn list_plugins(
         scan_plugin_skills(&db, &st.layout)
     })
     .await?;
+    Ok(ok_json(res))
+}
+
+async fn list_mcp_servers() -> Result<Json<ApiEnvelope<McpDiscoveryResult>>, ApiError> {
+    let res = run_blocking(|| Ok(scan_mcp_servers())).await?;
     Ok(ok_json(res))
 }
 
@@ -1631,7 +1655,10 @@ async fn put_llm_settings(
     req.cli_harness = req.cli_harness.trim().to_ascii_lowercase();
     req.api_provider = req.api_provider.trim().to_ascii_lowercase();
     req.reasoning_effort = req.reasoning_effort.trim().to_ascii_lowercase();
-    req.model = req.model.map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
+    req.model = req
+        .model
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty());
     validate_llm_config(&req)?;
 
     let st = state.clone();
@@ -1757,9 +1784,9 @@ async fn post_security_scan(
         {
             Ok(Some(report)) => {
                 let provider_label = report.provider_or_harness.clone();
-                let details_json =
-                    serde_json::to_string(&report).unwrap_or_else(|_| "{}".into());
-                let final_verdict = if outcome.run.verdict == "REJECT" || report.verdict == "REJECT" {
+                let details_json = serde_json::to_string(&report).unwrap_or_else(|_| "{}".into());
+                let final_verdict = if outcome.run.verdict == "REJECT" || report.verdict == "REJECT"
+                {
                     "REJECT".to_string()
                 } else {
                     report.verdict.clone()
@@ -1931,7 +1958,10 @@ async fn post_marketplace_install(
     let mut all_specs = Vec::new();
     for h in &req.harness_ids {
         let bin = resolve_marketplace_cli(h).ok_or_else(|| {
-            SkillError::NotFound(format!("native CLI for harness '{}' is not installed on PATH", h))
+            SkillError::NotFound(format!(
+                "native CLI for harness '{}' is not installed on PATH",
+                h
+            ))
         })?;
         let specs = build_install_commands(
             h,
