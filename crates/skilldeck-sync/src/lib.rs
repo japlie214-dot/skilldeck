@@ -43,7 +43,7 @@ pub use marketplace::{
     MarketplacesOverview, NativeCliCommandSpec, OrchestratorMode, build_install_commands,
     build_marketplace_add_command, build_uninstall_command, build_update_commands,
     detect_compatible_harnesses, enforce_quarantine_verdict_gate, ensure_native_cli_supported,
-    execute_cli_spec, list_harness_capabilities, marketplace_add_support,
+    execute_cli_spec, execute_cli_spec_env, list_harness_capabilities, marketplace_add_support,
     resolve_default_marketplace_plugin, resolve_marketplace_cli, run_cli_specs, run_cli_specs_all,
     sync_marketplaces_from_disk,
 };

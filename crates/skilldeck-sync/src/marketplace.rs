@@ -856,8 +856,17 @@ pub fn sync_marketplaces_from_disk(db: &VaultDb) -> Result<MarketplacesOverview>
 }
 
 pub async fn execute_cli_spec(spec: &NativeCliCommandSpec) -> Result<CliExecutionResult> {
+    execute_cli_spec_env(spec, &[]).await
+}
+
+/// Same as `execute_cli_spec`, with extra environment variables (e.g. uv's tool folder).
+pub async fn execute_cli_spec_env(
+    spec: &NativeCliCommandSpec,
+    env: &[(String, String)],
+) -> Result<CliExecutionResult> {
     let start = Instant::now();
     let mut cmd = Command::new(&spec.program);
+    cmd.envs(env.iter().map(|(k, v)| (k, v)));
     cmd.args(&spec.args)
         .kill_on_drop(true)
         .stdin(Stdio::null())

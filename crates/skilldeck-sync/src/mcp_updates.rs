@@ -78,6 +78,13 @@ pub struct InstallerRoots {
     pub tool_bin_dirs: Vec<PathBuf>,
     /// PATH, to resolve bare commands and find `uv` / `npm`.
     pub path_dirs: Vec<PathBuf>,
+    /// Agents installed as packaged (Store / MSIX) apps: runtime → the app's private AppData
+    /// (`%LOCALAPPDATA%\Packages\<app>\LocalCache`). What the app installs into AppData lands
+    /// there; only the app sees it at the usual path.
+    pub app_stores: Vec<(String, PathBuf)>,
+    /// The real `%APPDATA%` and `%LOCALAPPDATA%`, to map a path into an app's private copy.
+    pub roaming: Option<PathBuf>,
+    pub local: Option<PathBuf>,
 }
 
 impl InstallerRoots {
@@ -103,12 +110,134 @@ impl InstallerRoots {
         let path_dirs = std::env::var_os("PATH")
             .map(|p| std::env::split_paths(&p).collect())
             .unwrap_or_default();
+        let env_dir = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+        let local = env_dir("LOCALAPPDATA");
+        let mut app_stores = Vec::new();
+        // Claude Desktop from the Microsoft Store / MSIX: Packages\Claude_<publisher id>.
+        if let Some(l) = &local
+            && let Ok(rd) = std::fs::read_dir(l.join("Packages"))
+        {
+            for e in rd.flatten() {
+                let n = e.file_name().to_string_lossy().to_string();
+                if n.starts_with("Claude_") && e.path().join("LocalCache").is_dir() {
+                    app_stores.push(("claude-desktop".to_string(), e.path().join("LocalCache")));
+                }
+            }
+        }
         Self {
             uv_tool_dirs,
             tool_bin_dirs,
             path_dirs,
+            app_stores,
+            roaming: env_dir("APPDATA"),
+            local,
         }
     }
+
+    fn app_store(&self, runtime: &str) -> Option<&Path> {
+        self.app_stores.iter().find(|(r, _)| r == runtime).map(|(_, p)| p.as_path())
+    }
+
+    /// The same path inside an app's private AppData, when it exists there.
+    fn private_copy(&self, store: &Path, p: &Path) -> Option<PathBuf> {
+        let ps = p.to_string_lossy();
+        for (base, sub) in [(&self.roaming, "Roaming"), (&self.local, "Local")] {
+            let Some(b) = base else { continue };
+            let bs = b.to_string_lossy();
+            let bs = bs.trim_end_matches(['\\', '/']);
+            // Windows paths compare without case.
+            if ps.len() > bs.len()
+                && ps.is_char_boundary(bs.len())
+                && ps[..bs.len()].eq_ignore_ascii_case(bs)
+                && ps[bs.len()..].starts_with(['\\', '/'])
+            {
+                let rest = Path::new(ps[bs.len()..].trim_start_matches(['\\', '/']));
+                // Plain folder names only: a `..` or a drive in the rest could leave the store.
+                if !rest
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))
+                {
+                    return None;
+                }
+                let mapped = store.join(sub).join(rest);
+                return mapped.is_file().then_some(mapped);
+            }
+        }
+        None
+    }
+}
+
+/// The uv a packaged app installed for itself (`pip install --user uv` inside it), if any.
+fn app_uv(store: &Path) -> Option<PathBuf> {
+    for sub in ["Roaming", "Local"] {
+        let Ok(rd) = std::fs::read_dir(store.join(sub).join("Python")) else { continue };
+        for e in rd.flatten() {
+            let uv = e.path().join("Scripts").join("uv.exe");
+            if uv.is_file() {
+                return Some(uv);
+            }
+        }
+    }
+    None
+}
+
+/// True when a launcher's built-in path points into the store by its full path, so it also
+/// works outside the app (uv run from outside writes those; the app's own uv writes the short
+/// `%APPDATA%` path that only resolves inside it).
+fn launcher_points_into(launcher: &Path, store: &Path) -> bool {
+    let Ok(bytes) = std::fs::read(launcher) else { return false };
+    let hay = String::from_utf8_lossy(&bytes).to_lowercase().replace('/', "\\");
+    let needle = store.to_string_lossy().to_lowercase().replace('/', "\\");
+    !needle.is_empty() && hay.contains(&needle)
+}
+
+/// What a packaged app installed for itself lives in its private AppData. A uv tool there is
+/// updated with the app's own uv, pointed at the app's tool, bin and cache folders, so the same
+/// copy the app runs is the one updated and no second uv is needed. Its launcher is run for the
+/// health check only once it points into the store by full path (otherwise it only works inside
+/// the app). pip installs there are read, not run or updated.
+fn inside_app(mut i: Installer, agent: &str, pin: Option<&str>, store: &Path, launcher: &Path) -> Installer {
+    i.entry_point = None;
+    i.upgrade = None;
+    i.upgrade_env = vec![];
+    let pkg = i.package.clone().unwrap_or_default();
+    let uv = (i.kind == "uv_tool").then(|| app_uv(store)).flatten();
+    if let (Some(uv), Some(bin)) = (uv, launcher.parent()) {
+        // `upgrade` keeps a pin; a forced reinstall moves to the newest release.
+        let args: Vec<String> = match pin {
+            Some(_) => vec!["tool".into(), "install".into(), "--force".into(), pkg.clone()],
+            None => vec!["tool".into(), "upgrade".into(), pkg.clone()],
+        };
+        let path = |p: PathBuf| p.to_string_lossy().into_owned();
+        i.upgrade_env = vec![
+            ("UV_TOOL_DIR".into(), path(store.join("Roaming").join("uv").join("tools"))),
+            ("UV_TOOL_BIN_DIR".into(), path(bin.to_path_buf())),
+            ("UV_CACHE_DIR".into(), path(store.join("Local").join("uv").join("cache"))),
+        ];
+        i.upgrade = Some((uv, args));
+        if launcher_points_into(launcher, store) {
+            i.entry_point = Some(launcher.to_path_buf());
+        }
+        let pinned = pin
+            .map(|p| format!(" It was installed pinned to {p}; Update reinstalls the newest release."))
+            .unwrap_or_default();
+        i.note = Some(format!(
+            "Installed from inside {agent}, in its private app folder. Update runs {agent}'s own uv on that folder; quit {agent} first if this server is running.{pinned}"
+        ));
+        return i;
+    }
+    let how = match (i.kind, pin) {
+        ("uv_tool", Some(p)) => format!(
+            " It was installed pinned to {p}, so ask Claude in {agent} to run `uv tool install --force {pkg}`."
+        ),
+        ("uv_tool", None) => format!(" To update, ask Claude in {agent} to run `uv tool upgrade {pkg}`."),
+        ("pip", _) => format!(" To update, ask Claude in {agent} to run `pip install --upgrade {pkg}`."),
+        _ => String::new(),
+    };
+    i.note = Some(format!(
+        "Installed from inside {agent}, in its private app folder. Skilldeck reads its version there but doesn't run or update it.{how}"
+    ));
+    i
 }
 
 /// How one launch command was installed, worked out from disk alone.
@@ -124,6 +253,8 @@ pub struct Installer {
     /// A package's own entry point, safe to run with `--version`.
     pub entry_point: Option<PathBuf>,
     pub upgrade: Option<(PathBuf, Vec<String>)>,
+    /// Environment the upgrade needs (uv's tool, bin and cache folders for a packaged app).
+    pub upgrade_env: Vec<(String, String)>,
     pub note: Option<String>,
 }
 
@@ -400,7 +531,7 @@ fn python_in(root: &Path, scripts_dir: &Path) -> Option<PathBuf> {
 }
 
 /// A uv tool whose receipt lists `entry` as one of its installed entry points.
-fn uv_tool_owning(entry: &Path, roots: &InstallerRoots) -> Option<(PathBuf, String)> {
+fn uv_tool_owning(entry: &Path, roots: &InstallerRoots) -> Option<(PathBuf, String, Option<String>)> {
     let stem = stem_of(entry);
     for d in &roots.uv_tool_dirs {
         let Ok(rd) = std::fs::read_dir(d) else { continue };
@@ -427,15 +558,21 @@ fn uv_tool_owning(entry: &Path, roots: &InstallerRoots) -> Option<(PathBuf, Stri
             if !owns {
                 continue;
             }
-            let pkg = tool["requirements"]
+            let req = tool["requirements"]
                 .as_array()
                 .and_then(|a| a.iter().next())
-                .and_then(|r| r.as_inline_table())
+                .and_then(|r| r.as_inline_table());
+            let pkg = req
                 .and_then(|t| t.get("name"))
                 .and_then(|v| v.as_str())
                 .map(str::to_string)
                 .unwrap_or_else(|| e.file_name().to_string_lossy().into_owned());
-            return Some((e.path(), pkg));
+            let spec = req
+                .and_then(|t| t.get("specifier"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .filter(|s| !s.is_empty());
+            return Some((e.path(), pkg, spec));
         }
     }
     None
@@ -527,6 +664,29 @@ pub fn detect_installer(e: &McpServerEntry, roots: &InstallerRoots) -> Installer
             ..Default::default()
         };
     }
+    // A packaged agent (Claude Desktop from the Store) sees its own private AppData first.
+    if let Some(store) = roots.app_store(&e.runtime) {
+        let private = InstallerRoots {
+            uv_tool_dirs: vec![store.join("Roaming").join("uv").join("tools")],
+            tool_bin_dirs: vec![],
+            path_dirs: vec![],
+            ..roots.clone()
+        };
+        // Inside the app if the file only exists in its private copy, or its private uv owns it.
+        let mapped = resolved.as_deref().and_then(|p| roots.private_copy(store, p));
+        let candidate = mapped.clone().or_else(|| resolved.clone().filter(|p| p.is_file()));
+        if let Some(p) = candidate {
+            let owner = uv_tool_owning(&p, &private);
+            if mapped.is_some() || owner.is_some() {
+                let i = place(&p, &stem, &private);
+                if !matches!(i.kind, "unknown" | "orphan") {
+                    let pin = owner.and_then(|(_, _, spec)| spec);
+                    return inside_app(i, &e.runtime_label, pin.as_deref(), store, &p);
+                }
+            }
+        }
+    }
+
     let Some(path) = resolved.filter(|p| p.is_file()) else {
         return Installer {
             kind: "unknown",
@@ -534,7 +694,13 @@ pub fn detect_installer(e: &McpServerEntry, roots: &InstallerRoots) -> Installer
             ..Default::default()
         };
     };
+    place(&path, &stem, roots)
+}
 
+/// How an existing program file was installed: pip / venv, uv tool, npm global, or not known.
+fn place(path: &Path, stem: &str, roots: &InstallerRoots) -> Installer {
+    let path = path.to_path_buf();
+    let stem = stem.to_string();
     // pip / venv: <root>/Scripts/<x>.exe or <root>/bin/<x>, owned by a dist-info's entry_points.
     if let Some(scripts) = path.parent()
         && scripts
@@ -576,7 +742,7 @@ pub fn detect_installer(e: &McpServerEntry, roots: &InstallerRoots) -> Installer
     }
 
     // uv tool entry point copied into ~/.local/bin; the receipt says which tool owns it.
-    if let Some((tool_dir, pkg)) = uv_tool_owning(&path, roots) {
+    if let Some((tool_dir, pkg, _spec)) = uv_tool_owning(&path, roots) {
         let uv = which("uv", &roots.path_dirs);
         return Installer {
             kind: "uv_tool",
@@ -1000,10 +1166,11 @@ pub fn check_mcp_updates(
 }
 
 /// The installer's own upgrade command for one registration, or why there isn't one.
+/// The command and the extra environment it needs.
 pub fn build_mcp_upgrade_command(
     e: &McpServerEntry,
     roots: &InstallerRoots,
-) -> skilldeck_core::Result<NativeCliCommandSpec> {
+) -> skilldeck_core::Result<(NativeCliCommandSpec, Vec<(String, String)>)> {
     let i = detect_installer(e, roots);
     let Some((program, args)) = i.upgrade else {
         return Err(skilldeck_core::SkillError::InvalidArgs(
@@ -1011,13 +1178,16 @@ pub fn build_mcp_upgrade_command(
                 .unwrap_or_else(|| format!("Skilldeck can't update {} ({} install).", e.name, i.kind)),
         ));
     };
-    Ok(NativeCliCommandSpec {
-        harness_id: e.runtime.clone(),
-        action: "mcp_upgrade".into(),
-        display_command: format_display_command(&program, &args),
-        program,
-        args,
-    })
+    Ok((
+        NativeCliCommandSpec {
+            harness_id: e.runtime.clone(),
+            action: "mcp_upgrade".into(),
+            display_command: format_display_command(&program, &args),
+            program,
+            args,
+        },
+        i.upgrade_env,
+    ))
 }
 
 /// Asks PyPI or npm for a package's latest version. Names are checked before they go in a URL.
@@ -1102,6 +1272,7 @@ mod tests {
             uv_tool_dirs: vec![t.join("uvtools")],
             tool_bin_dirs: vec![t.join("localbin")],
             path_dirs: vec![bin.clone()],
+            ..Default::default()
         };
 
         // pip: package and version from the dist-info that names the script.
@@ -1174,6 +1345,109 @@ mod tests {
         let mut remote = entry("claude-code", "r", "", &[]);
         remote.command = None;
         assert_eq!(detect_installer(&remote, &roots).kind, "remote");
+    }
+
+    /// Claude Desktop from the Store keeps what it installs in its private AppData; the
+    /// launcher in ~/.local/bin points there, so only Desktop can run it.
+    #[test]
+    fn what_a_packaged_desktop_installed_for_itself_is_read_not_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path();
+        let store = t.join("Packages/Claude_x/LocalCache");
+        let roots = InstallerRoots {
+            tool_bin_dirs: vec![t.join("localbin")],
+            app_stores: vec![("claude-desktop".into(), store.clone())],
+            roaming: Some(t.join("AppData/Roaming")),
+            local: Some(t.join("AppData/Local")),
+            ..Default::default()
+        };
+        // uv tool installed from inside Desktop: receipt and venv in the private copy.
+        let launcher = t.join("localbin/browser-use.exe");
+        write(&launcher, "");
+        let tool = store.join("Roaming/uv/tools/browser-use");
+        write(
+            &tool.join("uv-receipt.toml"),
+            &format!(
+                "[tool]
+requirements = [{{ name = \"browser-use\", specifier = \"==1.0.9\" }}]
+entrypoints = [{{ name = \"browser-use\", install-path = '{}' }}]
+",
+                launcher.to_string_lossy()
+            ),
+        );
+        write(&tool.join("Lib/site-packages/browser_use-1.0.9.dist-info/METADATA"), "Name: browser-use
+Version: 1.0.9
+");
+        let mut desk = entry("claude-desktop", "browser-use", &launcher.to_string_lossy(), &["--cli-mcp"]);
+        desk.runtime_label = "Claude Desktop".into();
+        let i = detect_installer(&desk, &roots);
+        assert_eq!((i.kind, i.package.as_deref(), i.installed_version.as_deref()), ("uv_tool", Some("browser-use"), Some("1.0.9")));
+        assert!(i.entry_point.is_none(), "its launcher only works inside Desktop");
+        assert!(i.upgrade.is_none(), "an update from outside would change a different copy");
+        let note = i.note.unwrap();
+        assert!(note.contains("inside Claude Desktop") && note.contains("pinned to ==1.0.9"), "{note}");
+        assert!(note.contains("`uv tool install --force browser-use`"), "{note}");
+        // The same launcher for another agent: nothing outside Desktop owns it.
+        let other = detect_installer(&entry("claude-code", "browser-use", &launcher.to_string_lossy(), &[]), &roots);
+        assert_eq!(other.kind, "orphan");
+
+        // pip --user from inside Desktop: the script exists only in the private copy.
+        let user_scripts = store.join("Roaming/Python/Python313/Scripts");
+        let root = store.join("Roaming/Python/Python313");
+        let di = root.join("Lib/site-packages/mcp_x-0.4.0.dist-info");
+        write(&di.join("METADATA"), "Name: mcp-x
+Version: 0.4.0
+");
+        write(&di.join("entry_points.txt"), "[console_scripts]
+mcp-x = mcp_x:main
+");
+        write(&user_scripts.join("mcp-x.exe"), "");
+        let real_path = t.join("AppData/Roaming/Python/Python313/Scripts/mcp-x.exe");
+        let mut e = entry("claude-desktop", "x", &real_path.to_string_lossy().to_uppercase(), &[]);
+        e.runtime_label = "Claude Desktop".into();
+        let i = detect_installer(&e, &roots);
+        assert_eq!((i.kind, i.installed_version.as_deref()), ("pip", Some("0.4.0")));
+        assert!(i.entry_point.is_none() && i.upgrade.is_none());
+        assert!(i.note.unwrap().contains("`pip install --upgrade mcp-x`"));
+        // Once the app has its own uv, Update runs that uv on the app's folders (no second uv).
+        let app_uv_exe = store.join("Roaming/Python/Python313/Scripts/uv.exe");
+        write(&app_uv_exe, "");
+        let i = detect_installer(&desk, &roots);
+        let (prog, args) = i.upgrade.clone().expect("the app's own uv can update its tool");
+        assert_eq!(prog, app_uv_exe);
+        assert_eq!(args, ["tool", "install", "--force", "browser-use"], "pinned: reinstall moves off the pin");
+        let env: std::collections::BTreeMap<_, _> = i.upgrade_env.iter().cloned().collect();
+        assert_eq!(env["UV_TOOL_DIR"], store.join("Roaming").join("uv").join("tools").to_string_lossy());
+        assert_eq!(env["UV_TOOL_BIN_DIR"], t.join("localbin").to_string_lossy());
+        assert_eq!(env["UV_CACHE_DIR"], store.join("Local").join("uv").join("cache").to_string_lossy());
+        assert!(i.note.unwrap().contains("quit Claude Desktop first"));
+        // The app-written launcher (short %APPDATA% path) isn't run; one that names the store is.
+        assert!(i.entry_point.is_none());
+        write(&launcher, &format!("MZ...#!{}\\uv\\tools\\browser-use\\Scripts\\python.exe", store.join("Roaming").to_string_lossy()));
+        assert_eq!(detect_installer(&desk, &roots).entry_point.as_deref(), Some(launcher.as_path()));
+        let (spec, env) = build_mcp_upgrade_command(&desk, &roots).unwrap();
+        assert_eq!(spec.action, "mcp_upgrade");
+        assert_eq!(env.len(), 3);
+        std::fs::remove_file(&app_uv_exe).unwrap();
+        write(&launcher, "");
+
+        // A path that climbs out of AppData is never mapped into the store, even when a file
+        // with that name exists both outside and inside it.
+        write(&t.join("elsewhere/evil.exe"), "");
+        // Where Roaming/../../elsewhere would land from the store, so only the guard stops it.
+        write(&store.join("Roaming/../../elsewhere/evil.exe"), "");
+        let climb = t.join("AppData/Roaming/../../elsewhere/evil.exe");
+        assert!(roots.private_copy(&store, &climb).is_none());
+        let mut e = entry("claude-desktop", "climb", &climb.to_string_lossy(), &[]);
+        e.runtime_label = "Claude Desktop".into();
+        let i = detect_installer(&e, &roots);
+        assert!(!i.note.unwrap_or_default().contains("inside Claude Desktop"), "{}", i.kind);
+        // A Roaming path with no private copy isn't claimed for Desktop either.
+        let absent = t.join("AppData/Roaming/Python/Python313/Scripts/nothing.exe");
+        assert!(roots.private_copy(&store, &absent).is_none());
+        // Without a private copy the usual rules apply.
+        let plain = InstallerRoots { app_stores: vec![], ..roots.clone() };
+        assert_eq!(detect_installer(&desk, &plain).kind, "orphan");
     }
 
     #[test]

@@ -1550,7 +1550,8 @@ async fn post_mcp_update(
         build_mcp_upgrade_command(&entry, &InstallerRoots::detect())
     })
     .await?;
-    let results = run_cli_specs(&[spec]).await?;
+    let (spec, env) = spec;
+    let results = vec![skilldeck_sync::execute_cli_spec_env(&spec, &env).await?];
     Ok(ok_json(results))
 }
 
