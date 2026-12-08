@@ -147,6 +147,26 @@ dialog::backdrop {
   animation: panel-enter 180ms var(--ease-workbench) both;
 }
 
+@keyframes drawer-in {
+  from {
+    transform: translateX(100%);
+  }
+  to {
+    transform: translateX(0);
+  }
+}
+
+.animate-drawer-in {
+  animation: drawer-in 180ms var(--ease-workbench) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-drawer-in,
+  .animate-panel-enter {
+    animation: none;
+  }
+}
+
 .workbench-tip {
   inset: auto;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);

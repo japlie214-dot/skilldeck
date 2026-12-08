@@ -1727,7 +1727,7 @@ dependencies = [
 
 [[package]]
 name = "skilldeck-cli"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "clap",
  "open",
@@ -1745,7 +1745,7 @@ dependencies = [
 
 [[package]]
 name = "skilldeck-core"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "rusqlite",
  "rusqlite_migration",
@@ -1760,7 +1760,7 @@ dependencies = [
 
 [[package]]
 name = "skilldeck-lint"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "regex",
  "serde",
@@ -1774,7 +1774,7 @@ dependencies = [
 
 [[package]]
 name = "skilldeck-server"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "axum",
  "axum-frontend",
@@ -1794,7 +1794,7 @@ dependencies = [
 
 [[package]]
 name = "skilldeck-sync"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "flate2",
  "reqwest",

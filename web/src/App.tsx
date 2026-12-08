@@ -1,42 +1,34 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from './api/client';
 import { loadCachedWorkbench, saveCachedWorkbench } from './api/cache';
-import { normalizeWorkbenchRows, type UnifiedSkillRow } from './api/grouping';
-import type { WorkbenchSnapshot } from './api/types';
-import { AppShell } from './components/AppShell';
+import { buildCapabilities } from './api/capabilities';
+import type { UnifiedSkillRow } from './api/grouping';
+import type { McpDiscoveryResult, WorkbenchSnapshot } from './api/types';
+import { AppShell, type PageId } from './components/AppShell';
+import { CapabilitiesView } from './views/CapabilitiesView';
 import { InspectorView, type InspectTarget } from './views/InspectorView';
-import { MatrixView } from './views/MatrixView';
-import { McpView } from './views/McpView';
+import { MarketplacesPanel } from './views/MarketplacesPanel';
 import { QuarantineView } from './views/QuarantineView';
 import { SecurityView } from './views/SecurityView';
 
-function parseRoute(): { anchor: string | null } {
+function pageFromLocation(): PageId {
   const hash = window.location.hash.replace(/^#/, '');
-  if (
-    hash === 'section-inventory' ||
-    hash === 'section-mcp' ||
-    hash === 'section-security' ||
-    hash === 'section-quarantine'
-  ) {
-    return { anchor: hash };
-  }
+  if (hash === 'vet' || hash === 'section-security' || hash === 'section-quarantine') return 'vet';
   const path = window.location.pathname;
-  if (path === '/security') return { anchor: 'section-security' };
-  if (path === '/quarantine') return { anchor: 'section-quarantine' };
-  return { anchor: null };
+  if (path === '/security' || path === '/quarantine') return 'vet';
+  return 'capabilities';
 }
 
 export const App: React.FC = () => {
-  const initialRoute = parseRoute();
+  const [page, setPage] = useState<PageId>(pageFromLocation);
   const [inspectTarget, setInspectTarget] = useState<InspectTarget | null>(null);
-  const [mcpCount, setMcpCount] = useState(0);
+  const [mcp, setMcp] = useState<McpDiscoveryResult | null>(null);
   const [scope, setScope] = useState<'global' | 'project'>('global');
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
 
   const [workbench, setWorkbench] = useState<WorkbenchSnapshot | null>(() =>
     loadCachedWorkbench('global', null),
   );
-  const [busyAction] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
   const inspectorDialogRef = useRef<HTMLDialogElement | null>(null);
@@ -119,13 +111,29 @@ export const App: React.FC = () => {
     return () => stopPolling();
   }, [scope, selectedProjectId, loadWorkbench, stopPolling]);
 
-  useEffect(() => {
-    if (!initialRoute.anchor) return;
-    const el = document.getElementById(initialRoute.anchor);
-    if (el) {
-      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  const loadMcp = useCallback(async () => {
+    try {
+      setMcp(await api.mcpServers());
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Couldn't read MCP servers.");
     }
-  }, [initialRoute.anchor]);
+  }, [notify]);
+
+  useEffect(() => {
+    void loadMcp();
+  }, [loadMcp]);
+
+  const changePage = useCallback((next: PageId) => {
+    setPage(next);
+    window.history.replaceState({}, '', next === 'vet' ? '#vet' : window.location.pathname);
+    window.scrollTo({ top: 0 });
+  }, []);
+
+  useEffect(() => {
+    const onHash = () => setPage(pageFromLocation());
+    window.addEventListener('hashchange', onHash);
+    return () => window.removeEventListener('hashchange', onHash);
+  }, []);
 
   const openSkillInspector = useCallback(
     (
@@ -195,6 +203,7 @@ export const App: React.FC = () => {
   }, [inspectTarget]);
 
   const handleBackgroundRefresh = useCallback(async () => {
+    void loadMcp();
     try {
       const res = await api.refreshWorkbench(scope, selectedProjectId);
       setWorkbench((prev) => (prev ? { ...prev, refreshing: res.refreshing } : prev));
@@ -202,7 +211,7 @@ export const App: React.FC = () => {
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Background refresh failed to start');
     }
-  }, [scope, selectedProjectId, scheduleCachePoll, notify]);
+  }, [scope, selectedProjectId, scheduleCachePoll, notify, loadMcp]);
 
   const handleAddProject = useCallback(
     async (path: string) => {
@@ -249,20 +258,13 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('keydown', onKey);
   }, [handleBackgroundRefresh]);
 
-  const normalizedRows = useMemo(() => normalizeWorkbenchRows(workbench), [workbench]);
-  const totalSkillsCount = normalizedRows.length;
-  const securityIssueCount = useMemo(
-    () => normalizedRows.filter((r) => r.riskGrade !== 'clean' && r.riskGrade !== 'low').length,
-    [normalizedRows],
-  );
+  const model = useMemo(() => buildCapabilities(workbench, mcp), [workbench, mcp]);
 
   return (
     <AppShell
       health={workbench?.health ?? null}
-      totalSkillsCount={totalSkillsCount}
-      securityIssueCount={securityIssueCount}
-      mcpCount={mcpCount}
-      toolVersions={workbench?.tool_versions ?? []}
+      page={page}
+      onPageChange={changePage}
       projects={workbench?.projects ?? []}
       scope={scope}
       selectedProjectId={selectedProjectId}
@@ -273,45 +275,47 @@ export const App: React.FC = () => {
       onAddProject={handleAddProject}
       onDeleteProject={handleDeleteProject}
       cachedAt={workbench?.cached_at ?? null}
-      fromCache={workbench?.from_cache ?? false}
       backgroundRefreshing={workbench?.refreshing ?? false}
-      busyAction={busyAction}
       onRefresh={handleBackgroundRefresh}
       statusMessage={statusMessage}
     >
-      <div className="flex flex-col gap-10 pb-12">
-        <MatrixView
-          workbench={workbench}
-          onRefresh={() => loadWorkbench(true)}
-          onInspectSkill={openSkillInspector}
-          onGoQuarantine={() => {
-            document.getElementById('section-quarantine')?.scrollIntoView({ behavior: 'smooth' });
-            document.getElementById('ingest-source')?.focus();
-          }}
-          onNotify={notify}
+      {page === 'capabilities' ? (
+        <CapabilitiesView
+          model={model}
+          loading={!workbench || workbench.refreshing || !mcp}
+          warnings={mcp?.warnings ?? []}
+          onOpenFiles={(skill) => openSkillInspector(skill)}
+          onVet={() => changePage('vet')}
         />
-
-        <McpView onCount={setMcpCount} />
-
-        <SecurityView
-          workbench={workbench}
-          onInspectRow={(row) =>
-            openSkillInspector(row, {
-              path: row.primaryPath ?? '',
-              initialTab: 'security',
-            })
-          }
-          onRefreshAll={() => loadWorkbench(true)}
-          onNotify={notify}
-        />
-
-        <QuarantineView
-          items={workbench?.quarantine ?? []}
-          llmConfig={workbench?.llm_config ?? null}
-          onRefreshAll={() => loadWorkbench(true)}
-          onNotify={notify}
-        />
-      </div>
+      ) : (
+        <div className="flex flex-col gap-10 pb-12 max-w-[1400px]">
+          <div className="flex flex-col gap-1">
+            <h1 className="text-[20px] font-semibold tracking-tight m-0">Vet &amp; install</h1>
+            <p className="text-[12px] text-[var(--text-muted)] m-0">
+              Scan what your agents already have, inspect something new in Quarantine before you trust it, and install
+              through each agent's own CLI.
+            </p>
+          </div>
+          <SecurityView
+            workbench={workbench}
+            onInspectRow={(row) =>
+              openSkillInspector(row, {
+                path: row.primaryPath ?? '',
+                initialTab: 'security',
+              })
+            }
+            onRefreshAll={() => loadWorkbench(true)}
+            onNotify={notify}
+          />
+          <QuarantineView
+            items={workbench?.quarantine ?? []}
+            llmConfig={workbench?.llm_config ?? null}
+            onRefreshAll={() => loadWorkbench(true)}
+            onNotify={notify}
+          />
+          <MarketplacesPanel onRefreshAll={() => loadWorkbench(true)} onNotify={notify} />
+        </div>
+      )}
 
       {/* Light-Dismiss Top-Layer Read-Only Inspector Drawer */}
       <dialog
@@ -325,7 +329,8 @@ export const App: React.FC = () => {
             target={inspectTarget}
             onBack={() => inspectorDialogRef.current?.close()}
             onJumpToSecurity={() => {
-              document.getElementById('section-security')?.scrollIntoView({ behavior: 'smooth' });
+              inspectorDialogRef.current?.close();
+              changePage('vet');
             }}
             onRefreshAll={() => loadWorkbench(true)}
             onNotify={notify}
