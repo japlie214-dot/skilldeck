@@ -1,14 +1,17 @@
-import React, { useEffect, useState } from 'react';
-import { Bot, Clock, FileUp, Play, ShieldAlert, Terminal, Trash2, Upload } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { Bot, ChevronDown, ChevronRight, Clock, FileUp, Info, Play, ShieldAlert, Terminal, Trash2, Upload } from 'lucide-react';
 import { api } from '../api/client';
 import type {
   CliExecutionResult,
   DiscoveredSkillCandidate,
+  FindingAnnotation,
   FullSecurityScanResponse,
   LlmConfig,
   QuarantineCompatibleResponse,
   QuarantineDetail,
   QuarantineItemRecord,
+  NormalizedFinding,
+  RiskGrade,
 } from '../api/types';
 import { CliOutputDrawer } from '../components/CliOutputDrawer';
 import { SkillEditor } from '../components/SkillEditor';
@@ -29,6 +32,108 @@ function isolationBadgeLabel(harness: string): string {
   if (harness === 'agy') return 'Global MCP/plugins active';
   return 'Sanitized';
 }
+
+const ATTACK_SURFACE_BUCKETS: { id: string; label: string }[] = [
+  { id: 'config_hooks', label: 'Plugin Config, Hooks & MCP' },
+  { id: 'skills', label: 'Skills' },
+  { id: 'code', label: 'Executable Scripts & Source Code' },
+  { id: 'deps_secrets', label: 'Dependencies & Secrets' },
+];
+
+/** Mirrors skilldeck-lint `classify_attack_surface` for findings that predate the field. */
+function fallbackAttackSurface(f: NormalizedFinding): string {
+  const path = f.file_path.replace(/\\/g, '/').toLowerCase();
+  const name = path.split('/').pop() ?? path;
+  const cat = f.category.toLowerCase();
+  if (
+    path.includes('.claude-plugin/') ||
+    path.includes('.codex-plugin/') ||
+    path.includes('hooks/') ||
+    name === '.mcp.json' ||
+    name === 'plugin.json' ||
+    name === 'marketplace.json'
+  )
+    return 'config_hooks';
+  if (cat === 'secret' || cat === 'secret_leak' || cat === 'vuln' || cat === 'vulnerability')
+    return 'deps_secrets';
+  if (/(^|\/)(package-lock\.json|pnpm-lock\.yaml|yarn\.lock|cargo\.lock|uv\.lock|requirements\.txt|poetry\.lock)$/.test(path))
+    return 'deps_secrets';
+  if (name === 'skill.md' || path.includes('skills/')) return 'skills';
+  return 'code';
+}
+
+function findingBucket(f: NormalizedFinding): string {
+  const s = f.attack_surface;
+  return s && ATTACK_SURFACE_BUCKETS.some((b) => b.id === s) ? s : fallbackAttackSurface(f);
+}
+
+function dispositionTone(d: string): 'danger' | 'warn' | 'neutral' {
+  if (d === 'confirmed') return 'danger';
+  if (d === 'needs_human_review') return 'warn';
+  return 'neutral';
+}
+
+const FindingBucket: React.FC<{
+  label: string;
+  findings: NormalizedFinding[];
+  annotations: Map<string, FindingAnnotation>;
+}> = ({ label, findings, annotations }) => {
+  const [open, setOpen] = useState(findings.length > 0 && findings.length <= 25);
+  return (
+    <div className="rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)]">
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+        disabled={findings.length === 0}
+        className="w-full flex items-center justify-between gap-2 px-2.5 py-2 text-left text-[12px] font-medium text-[var(--text-primary)] disabled:text-[var(--text-muted)]"
+      >
+        <span className="inline-flex items-center gap-1.5">
+          {open ? <ChevronDown size={12} aria-hidden="true" /> : <ChevronRight size={12} aria-hidden="true" />}
+          <span>{label}</span>
+        </span>
+        <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">{findings.length}</span>
+      </button>
+      {open && findings.length > 0 && (
+        <div className="flex flex-col gap-1.5 p-1.5 pt-0">
+          {findings.map((f) => {
+            const ann = annotations.get(f.fingerprint) ?? annotations.get(f.id);
+            return (
+              <div
+                key={f.id}
+                className="p-2.5 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] flex flex-col gap-1"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono text-[12px] text-[var(--text-primary)] truncate">
+                    [{f.engine_display}] {f.rule_id}
+                  </span>
+                  <span className="inline-flex items-center gap-1 shrink-0">
+                    {ann && (
+                      <StatusPill
+                        label={`Stage 2: ${ann.disposition.replace(/_/g, ' ')}`}
+                        tone={dispositionTone(ann.disposition)}
+                      />
+                    )}
+                    <StatusPill label={f.severity} tone={riskTone(f.severity)} />
+                  </span>
+                </div>
+                <div className="font-mono text-[11px] text-[var(--text-muted)] break-all">
+                  {f.file_path}:{f.start_line} · {f.category}
+                </div>
+                <p className="text-[12px] text-[var(--text-secondary)] m-0">{f.message}</p>
+                {ann?.evidence && (
+                  <p className="text-[11px] text-[var(--text-muted)] m-0 pl-2 border-l border-[var(--border-hairline)]">
+                    {ann.evidence}
+                  </p>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+};
 
 export const QuarantineView: React.FC<{
   items: QuarantineItemRecord[];
@@ -85,6 +190,7 @@ export const QuarantineView: React.FC<{
     setPipelineResult(null);
     setConfirmCaution(false);
     setCliResults(null);
+    setInstallMarketplace('');
     if (!selectedId) {
       setDetail(null);
       setCompatibleOpts(null);
@@ -105,6 +211,7 @@ export const QuarantineView: React.FC<{
       .getQuarantineCompatible(selectedId)
       .then((compat) => {
         setCompatibleOpts(compat);
+        setInstallMarketplace(compat.default_plugin ?? '');
         setSelectedHarnesses(
           compat.compatible_harnesses
             .filter((h) => h.compatible && h.cli_installed)
@@ -190,9 +297,9 @@ export const QuarantineView: React.FC<{
     try {
       const health = await api.health();
       const homeRoot = health.home.replace(/\\/g, '/').replace(/\/+$/, '');
-      const stagedPath = `${homeRoot}/quarantine/${detail.item.id}/staged`;
+      const srcPath = `${homeRoot}/quarantine/${detail.item.id}/src`;
       const res = await api.runSecurityScan({
-        path: stagedPath,
+        path: srcPath,
         target_kind: 'quarantine',
         target_ref: detail.item.proposed_slug,
         quarantine_id: detail.item.id,
@@ -221,6 +328,18 @@ export const QuarantineView: React.FC<{
       setRunningPipeline(false);
     }
   };
+
+  const inventory = detail?.repo_inventory ?? null;
+  const invBadge =
+    'font-mono text-[10px] px-1.5 py-0.5 rounded-[4px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-secondary)]';
+  const annotationMap = useMemo(
+    () =>
+      new Map(
+        (pipelineResult?.llm_report?.finding_annotations ?? []).map((a) => [a.fingerprint, a] as const),
+      ),
+    [pipelineResult],
+  );
+  const newRisks = pipelineResult?.llm_report?.new_risks ?? [];
 
   const effectiveVerdict =
     pipelineResult?.run.verdict ??
@@ -473,6 +592,22 @@ export const QuarantineView: React.FC<{
                     <div className="font-mono text-[11px] text-[var(--text-muted)] truncate">
                       {detail.item.source_locator} · hash {detail.item.staged_hash.slice(0, 16)}
                     </div>
+                    {inventory && (
+                      <div className="flex flex-wrap items-center gap-1 mt-1.5">
+                        <span className={invBadge}>{inventory.detected_kind.replace(/_/g, ' ')}</span>
+                        <span className={invBadge}>
+                          {inventory.skills_found.length} skill{inventory.skills_found.length === 1 ? '' : 's'}
+                        </span>
+                        {inventory.manifests_found.map((m) => (
+                          <span key={m} className={invBadge}>
+                            {m}
+                          </span>
+                        ))}
+                        {inventory.marketplace_name && (
+                          <span className={invBadge}>marketplace: {inventory.marketplace_name}</span>
+                        )}
+                      </div>
+                    )}
                   </div>
                   <button
                     type="button"
@@ -483,6 +618,21 @@ export const QuarantineView: React.FC<{
                     <span>Delete Now</span>
                   </button>
                 </div>
+
+                {inventory && inventory.manual_setup_hints.length > 0 && (
+                  <div className="p-2.5 rounded-[8px] border border-[var(--status-warn)]/40 bg-[var(--bg-surface)] flex items-start gap-2 text-[12px] text-[var(--text-secondary)]">
+                    <Info size={14} strokeWidth={1.5} className="text-[var(--status-warn)] shrink-0 mt-0.5" aria-hidden="true" />
+                    <span>
+                      Manual setup not automated by native CLI install:{' '}
+                      {inventory.manual_setup_hints.map((h, i) => (
+                        <React.Fragment key={h}>
+                          {i > 0 && ', '}
+                          <code className="font-mono text-[11px] text-[var(--text-primary)]">{h}</code>
+                        </React.Fragment>
+                      ))}
+                    </span>
+                  </div>
+                )}
 
                 {/* On-demand Stage 1 SARIF + Stage 2 LLM Review Bar */}
                 <div className="p-3 rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] flex flex-wrap items-center gap-2 text-[12px]">
@@ -634,6 +784,27 @@ export const QuarantineView: React.FC<{
                                 Additional risks: {pipelineResult.llm_report.missed_risks.join('; ')}
                               </div>
                             )}
+                            {newRisks.length > 0 && (
+                              <div className="flex flex-col gap-1 pt-1.5 border-t border-[var(--border-hairline)]">
+                                <div className="font-medium">Stage 2 Additional Field Risks ({newRisks.length})</div>
+                                {newRisks.map((r, i) => (
+                                  <div
+                                    key={`${r.file_path}:${r.line}:${i}`}
+                                    className="p-2 rounded-[5px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] flex flex-col gap-0.5"
+                                  >
+                                    <div className="flex items-center justify-between gap-2">
+                                      <span className="text-[var(--text-primary)]">{r.title}</span>
+                                      <StatusPill label={r.severity.toLowerCase()} tone={riskTone(r.severity.toLowerCase() as RiskGrade)} />
+                                    </div>
+                                    <div className="font-mono text-[10px] text-[var(--text-muted)] break-all">
+                                      {r.file_path}
+                                      {r.line ? `:${r.line}` : ''}
+                                    </div>
+                                    <p className="m-0 text-[11px] text-[var(--text-secondary)]">{r.evidence}</p>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
                           </div>
                         )}
                       </div>
@@ -777,23 +948,16 @@ export const QuarantineView: React.FC<{
                         No static findings triggered on staged files.
                       </div>
                     ) : pipelineResult ? (
-                      pipelineResult.findings.map((f) => (
-                        <div
-                          key={f.id}
-                          className="p-2.5 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-subtle)] flex flex-col gap-1"
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="font-mono text-[12px] text-[var(--text-primary)]">
-                              [{f.engine_display}] {f.rule_id}
-                            </span>
-                            <StatusPill label={f.severity} tone={riskTone(f.severity)} />
-                          </div>
-                          <div className="font-mono text-[11px] text-[var(--text-muted)]">
-                            {f.file_path}:{f.start_line} · {f.category}
-                          </div>
-                          <p className="text-[12px] text-[var(--text-secondary)] m-0">{f.message}</p>
-                        </div>
-                      ))
+                      <div className="flex flex-col gap-1.5">
+                        {ATTACK_SURFACE_BUCKETS.map((b) => (
+                          <FindingBucket
+                            key={`${pipelineResult.run.id}-${b.id}`}
+                            label={b.label}
+                            findings={pipelineResult.findings.filter((f) => findingBucket(f) === b.id)}
+                            annotations={annotationMap}
+                          />
+                        ))}
+                      </div>
                     ) : (
                       detail.scan_report.findings.map((f, i) => (
                         <div

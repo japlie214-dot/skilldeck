@@ -32,8 +32,9 @@ use skilldeck_sync::{
     detect_compatible_harnesses, diff_skill_dirs, enforce_quarantine_verdict_gate,
     ensure_native_cli_supported, get_quarantine_detail, ingest_into_quarantine,
     ingest_markdown_into_quarantine, purge_expired_quarantine, reject_quarantine_item,
-    resolve_marketplace_cli, run_cli_specs, run_stage1_scan, run_stage2_llm_review,
-    scan_independent_skills, scan_plugin_skills, sync_marketplaces_from_disk, update_tools,
+    resolve_default_marketplace_plugin, resolve_marketplace_cli, run_cli_specs, run_stage1_scan,
+    run_stage2_llm_review, scan_independent_skills, scan_plugin_skills,
+    sync_marketplaces_from_disk, update_tools,
 };
 
 use crate::state::{
@@ -1053,9 +1054,9 @@ async fn inspect_skill_path(
         }
 
         let mut metadata = BTreeMap::new();
-        metadata.insert("author".into(), creator.clone());
+        metadata.insert("author".into(), skilldeck_core::YamlValue::String(creator.clone()));
         if let Some(ver) = &declared_version {
-            metadata.insert("version".into(), ver.clone());
+            metadata.insert("version".into(), skilldeck_core::YamlValue::String(ver.clone()));
         }
 
         let skill_paths: Vec<&str> = files
@@ -1270,7 +1271,7 @@ async fn get_quarantine_file(
                 return Err(SkillError::NotFound(format!("quarantine item '{}'", id)));
             }
         }
-        let abs = st.layout.quarantine_item_dir(&id).join("staged").join(&rel);
+        let abs = st.layout.resolve_quarantine_content_dir(&id).join(&rel);
         if !abs.is_file() {
             return Err(SkillError::NotFound(format!("quarantine file '{}'", rel_path)));
         }
@@ -1683,8 +1684,17 @@ async fn post_security_scan(
 ) -> Result<Json<ApiEnvelope<FullSecurityScanResponse>>, ApiError> {
     let st = state.clone();
     let raw_path = req.path.clone();
+    let qid_for_resolve = req.quarantine_id.clone();
     let (allowed_dir, saved_llm) = run_blocking(move || {
-        let dir = is_allowed_skill_dir(&st, std::path::Path::new(&raw_path))?;
+        let dir = if let Some(qid) = qid_for_resolve.as_deref()
+            && !std::path::Path::new(&raw_path).is_dir()
+        {
+            validate_single_segment_id(qid)?;
+            let resolved_q = st.layout.resolve_quarantine_content_dir(qid);
+            is_allowed_skill_dir(&st, &resolved_q)?
+        } else {
+            is_allowed_skill_dir(&st, std::path::Path::new(&raw_path))?
+        };
         let cfg = st.load_config()?;
         Ok((dir, cfg.llm))
     })
@@ -1813,6 +1823,7 @@ struct QuarantineCompatibleResponse {
     quarantine_id: String,
     verdict: String,
     source_hint: String,
+    default_plugin: Option<String>,
     compatible_harnesses: Vec<CompatibleHarnessOption>,
 }
 
@@ -1849,17 +1860,19 @@ async fn get_quarantine_compatible(
             .get_quarantine_item(&id)?
             .ok_or_else(|| SkillError::NotFound(format!("quarantine item '{}'", id)))?;
         let verdict = effective_quarantine_verdict(&db, &id)?;
-        let staged_dir = st.layout.quarantine_item_dir(&id).join("staged");
+        let content_dir = st.layout.resolve_quarantine_content_dir(&id);
         let source_hint = item
             .source_url
             .clone()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| staged_dir.to_string_lossy().to_string());
-        let compatible_harnesses = detect_compatible_harnesses(&staged_dir, &source_hint);
+            .unwrap_or_else(|| content_dir.to_string_lossy().to_string());
+        let default_plugin = resolve_default_marketplace_plugin(&content_dir);
+        let compatible_harnesses = detect_compatible_harnesses(&content_dir, &source_hint);
         Ok(QuarantineCompatibleResponse {
             quarantine_id: id,
             verdict,
             source_hint,
+            default_plugin,
             compatible_harnesses,
         })
     })

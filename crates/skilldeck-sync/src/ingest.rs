@@ -16,11 +16,23 @@ use skilldeck_lint::{
 };
 
 use crate::diff::DirectoryDiff;
-use crate::fs_ops::{copy_skill_dir, remove_materialized_path};
+use crate::fs_ops::remove_materialized_path;
 use crate::hash::{collect_regular_files_sorted, compute_skill_hash};
 
 const MAX_SINGLE_FILE_BYTES: u64 = 25 * 1024 * 1024; // 25 MiB
 const MAX_DECOMPRESSION_RATIO: u64 = 100;
+const SKIPPED_VENDOR_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    ".venv",
+    "venv",
+    "dist",
+    ".next",
+    ".turbo",
+    ".pytest_cache",
+    "__pycache__",
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IngestRequest {
@@ -40,6 +52,27 @@ pub struct DiscoveredSkillCandidate {
     pub description: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct RepoInventory {
+    pub detected_kind: String, // "plugin" | "multi_skill_repo" | "single_skill" | "mcp_or_code_repo" | "markdown_file"
+    pub manifests_found: Vec<String>,
+    pub skills_found: Vec<String>,
+    pub compatible_harnesses: Vec<String>,
+    pub manual_setup_hints: Vec<String>,
+    #[serde(default)]
+    pub marketplace_name: Option<String>,
+    #[serde(default)]
+    pub marketplace_plugins: Vec<String>,
+    #[serde(default)]
+    pub hook_files: Vec<String>,
+    #[serde(default)]
+    pub mcp_files: Vec<String>,
+    #[serde(default)]
+    pub script_files: Vec<String>,
+    #[serde(default)]
+    pub lockfiles: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuarantineDetail {
     pub item: QuarantineItemRecord,
@@ -49,6 +82,8 @@ pub struct QuarantineDetail {
     pub update_diff: Option<DirectoryDiff>,
     pub token_delta: Option<isize>,
     pub new_findings: Vec<SecurityFinding>,
+    #[serde(default)]
+    pub repo_inventory: Option<RepoInventory>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -181,9 +216,38 @@ pub fn ingest_into_quarantine(
 
     let staging_id = new_uuid_v7();
     let quarantine_root = layout.quarantine_item_dir(&staging_id);
-    let raw_dir = quarantine_root.join("raw");
-    std::fs::create_dir_all(&raw_dir)?;
+    let src_dir = quarantine_root.join("src");
+    std::fs::create_dir_all(&src_dir)?;
 
+    let res = ingest_into_quarantine_inner(
+        db,
+        layout,
+        config,
+        registry,
+        req,
+        parsed,
+        &staging_id,
+        &quarantine_root,
+        &src_dir,
+    );
+    if res.is_err() {
+        let _ = remove_materialized_path(&quarantine_root);
+    }
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ingest_into_quarantine_inner(
+    db: &VaultDb,
+    layout: &VaultLayout,
+    config: &GlobalConfig,
+    registry: &AdaptersRegistry,
+    req: &IngestRequest,
+    parsed: ParsedSource,
+    staging_id: &str,
+    quarantine_root: &Path,
+    src_dir: &Path,
+) -> Result<IngestOutcome> {
     let (source_type, source_locator, source_url, effective_ref, source_commit, default_subpath) =
         match parsed {
             ParsedSource::GitHub {
@@ -193,25 +257,24 @@ pub fn ingest_into_quarantine(
                 subpath,
             } => {
                 let r = req.ref_name.clone().or(ref_name);
-                let commit = hardened_git_clone(&url, r.as_deref(), &raw_dir)?;
-                enforce_dir_byte_cap(&raw_dir, config.ingest.max_bytes, &quarantine_root)?;
+                let commit = hardened_git_clone(&url, r.as_deref(), src_dir)?;
+                enforce_dir_byte_cap(src_dir, config.ingest.max_bytes, quarantine_root)?;
                 ("github".to_string(), locator, Some(url), r, Some(commit), subpath)
             }
             ParsedSource::Git { url, ref_name } => {
                 let r = req.ref_name.clone().or(ref_name);
-                let commit = hardened_git_clone(&url, r.as_deref(), &raw_dir)?;
-                enforce_dir_byte_cap(&raw_dir, config.ingest.max_bytes, &quarantine_root)?;
+                let commit = hardened_git_clone(&url, r.as_deref(), src_dir)?;
+                enforce_dir_byte_cap(src_dir, config.ingest.max_bytes, quarantine_root)?;
                 ("git".to_string(), url.clone(), Some(url), r, Some(commit), None)
             }
             ParsedSource::Archive { path } => {
                 if !path.is_file() {
-                    let _ = remove_materialized_path(&quarantine_root);
                     return Err(SkillError::NotFound(format!(
                         "archive '{}' not found",
                         path.display()
                     )));
                 }
-                extract_archive_safe(&path, &raw_dir, config)?;
+                extract_archive_safe(&path, src_dir, config)?;
                 (
                     "archive".to_string(),
                     path.to_string_lossy().to_string(),
@@ -223,13 +286,12 @@ pub fn ingest_into_quarantine(
             }
             ParsedSource::Local { path } => {
                 if !path.is_dir() {
-                    let _ = remove_materialized_path(&quarantine_root);
                     return Err(SkillError::NotFound(format!(
-                        "local skill directory '{}' not found",
+                        "local directory '{}' not found",
                         path.display()
                     )));
                 }
-                copy_skill_dir(&path, &raw_dir, false)?;
+                copy_repo_into_src(&path, src_dir)?;
                 (
                     "local".to_string(),
                     path.to_string_lossy().to_string(),
@@ -242,131 +304,431 @@ pub fn ingest_into_quarantine(
         };
 
     let requested_subpath = req.skill_path.clone().or(default_subpath);
-    let skill_dirs = discover_skill_dirs(&raw_dir, requested_subpath.as_deref())?;
-    if skill_dirs.is_empty() {
-        let _ = remove_materialized_path(&quarantine_root);
-        return Err(SkillError::NotFound(
-            "no SKILL.md found in ingested source".into(),
-        ));
-    }
-
-    if skill_dirs.len() > 1 && !req.allow_multi && requested_subpath.is_none() {
-        let mut candidates = Vec::new();
-        for (rel_dir, abs_dir) in &skill_dirs {
-            let md = std::fs::read_to_string(abs_dir.join("SKILL.md")).unwrap_or_default();
-            let (proposed_slug, description) = if let Ok(p) = parse_skill_md(&md) {
-                let folder = abs_dir.file_name().and_then(|n| n.to_str());
-                let slug = SkillSlug::parse_lenient(&p.frontmatter.name, folder)
-                    .map(|(s, _)| s.to_string())
-                    .unwrap_or_else(|_| "skill".into());
-                (slug, p.frontmatter.description)
-            } else {
-                ("unknown".into(), String::new())
-            };
-            candidates.push(DiscoveredSkillCandidate {
-                rel_skill_dir: rel_dir.clone(),
-                skill_md_path: if rel_dir.is_empty() {
-                    "SKILL.md".into()
-                } else {
-                    format!("{}/SKILL.md", rel_dir)
-                },
-                proposed_slug,
-                description,
-            });
-        }
-        return Ok(IngestOutcome::NeedsSelection {
-            staging_id,
-            candidates,
-        });
+    if let Some(sub) = requested_subpath.as_deref() {
+        let _ = discover_skill_dirs(src_dir, Some(sub))?;
     }
 
     let engine = RuleEngine::load_with_user_dir(Some(&layout.rules_dir()))?;
-    let mut staged_details = Vec::new();
-
-    for (idx, (rel_dir, abs_dir)) in skill_dirs.into_iter().enumerate() {
-        let item_id = if idx == 0 {
-            staging_id.clone()
-        } else {
-            new_uuid_v7()
-        };
-        let item_root = layout.quarantine_item_dir(&item_id);
-        let staged_dir = item_root.join("staged");
-        std::fs::create_dir_all(&staged_dir)?;
-
-        let is_root_skill = rel_dir.is_empty();
-        copy_skill_dir(&abs_dir, &staged_dir, is_root_skill)?;
-
-        let folder_hint_dir = if is_root_skill {
-            None
-        } else {
-            Some(abs_dir.as_path())
-        };
-
-        let detail = stage_and_scan_item(
-            db,
-            layout,
-            config,
-            registry,
-            &engine,
-            &item_id,
-            &staged_dir,
-            &source_type,
-            &source_locator,
-            source_url.as_deref(),
-            effective_ref.as_deref(),
-            source_commit.as_deref(),
-            if is_root_skill {
-                Some("SKILL.md".to_string())
-            } else {
-                Some(format!("{}/SKILL.md", rel_dir))
-            },
-            req.replaces_slug.as_deref(),
-            folder_hint_dir,
-        )?;
-        staged_details.push(detail);
-    }
-
-    // Clean raw_dir once staged copies are created
-    let _ = remove_materialized_path(&raw_dir);
+    let detail = stage_full_repo_item(
+        db,
+        layout,
+        config,
+        registry,
+        &engine,
+        staging_id,
+        src_dir,
+        &source_type,
+        &source_locator,
+        source_url.as_deref(),
+        effective_ref.as_deref(),
+        source_commit.as_deref(),
+        requested_subpath,
+        req.replaces_slug.as_deref(),
+    )?;
 
     Ok(IngestOutcome::Staged {
-        items: staged_details,
+        items: vec![detail],
     })
 }
 
+fn copy_repo_into_src(src: &Path, dest: &Path) -> Result<()> {
+    let files = collect_repo_files_sorted(src)?;
+    std::fs::create_dir_all(dest)?;
+    for (rel_posix, abs_src) in files {
+        let mut target_file = dest.to_path_buf();
+        for seg in rel_posix.split('/') {
+            target_file.push(seg);
+        }
+        if let Some(parent) = target_file.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(&abs_src, &target_file)?;
+    }
+    Ok(())
+}
+
+fn collect_repo_files_sorted(root: &Path) -> Result<Vec<(String, PathBuf)>> {
+    fn walk(
+        dir: &Path,
+        canonical_root: &Path,
+        rel_prefix: String,
+        out: &mut Vec<(String, PathBuf)>,
+    ) -> Result<()> {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Ok(());
+        };
+        let mut sorted: Vec<_> = entries.flatten().collect();
+        sorted.sort_by_key(|e| e.file_name());
+        for entry in sorted {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if SKIPPED_VENDOR_DIRS.contains(&name.as_str())
+                || name == ".DS_Store"
+                || name == "Thumbs.db"
+                || name == "desktop.ini"
+            {
+                continue;
+            }
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path)?;
+            if meta.file_type().is_symlink() {
+                if let Ok(canon) = std::fs::canonicalize(&path)
+                    && !canon.starts_with(canonical_root)
+                {
+                    return Err(SkillError::UnsupportedSymlink(format!(
+                        "symlink '{}' escapes repository root",
+                        if rel_prefix.is_empty() { name } else { format!("{}/{}", rel_prefix, name) }
+                    )));
+                }
+                continue;
+            }
+            let rel = if rel_prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{}/{}", rel_prefix, name)
+            };
+            if meta.is_dir() {
+                walk(&path, canonical_root, rel, out)?;
+            } else if meta.is_file() {
+                out.push((rel, path));
+            }
+        }
+        Ok(())
+    }
+
+    let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut out = Vec::new();
+    walk(root, &canonical_root, String::new(), &mut out)?;
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
+/// Fast read-only repo classifier (`v0.6.1` §2.2): inspects manifests, hooks, MCP configs,
+/// lockfiles, scripts, and skills inside `src_dir` while skipping vendor/build directories.
+pub fn classify_repo(src_dir: &Path, is_markdown_file: bool) -> RepoInventory {
+    let mut inv = RepoInventory::default();
+    if !src_dir.exists() {
+        return inv;
+    }
+
+    if is_markdown_file {
+        inv.detected_kind = "markdown_file".into();
+        if let Ok(files) = collect_repo_files_sorted(src_dir) {
+            for (rel, _) in files {
+                if rel.to_ascii_lowercase().ends_with(".md") {
+                    inv.skills_found.push(rel);
+                }
+            }
+        }
+        inv.compatible_harnesses = vec![
+            "claude-code".into(),
+            "codex".into(),
+            "antigravity-cli".into(),
+            "gemini-cli".into(),
+            "github-copilot".into(),
+        ];
+        return inv;
+    }
+
+    let Ok(files) = collect_repo_files_sorted(src_dir) else {
+        inv.detected_kind = "mcp_or_code_repo".into();
+        return inv;
+    };
+
+    let mut has_claude_plugin = false;
+    let mut has_claude_marketplace = false;
+    let mut has_codex_plugin = false;
+    let mut has_cursor_plugin = false;
+    let mut has_root_plugin = false;
+    let mut has_antigravity_plugin = false;
+    let mut has_gemini = false;
+    let mut has_copilot = false;
+    let mut has_pnpm_or_yarn = false;
+    let mut has_python_deps = false;
+    let mut has_env_example = false;
+
+    for (rel, _) in &files {
+        let lower = rel.to_ascii_lowercase();
+        let file_name = lower.rsplit('/').next().unwrap_or(&lower);
+
+        if lower == ".claude-plugin/plugin.json" {
+            has_claude_plugin = true;
+            inv.manifests_found.push(rel.clone());
+        } else if lower == ".claude-plugin/marketplace.json" {
+            has_claude_marketplace = true;
+            inv.manifests_found.push(rel.clone());
+        } else if lower == ".codex-plugin/plugin.json" || lower == ".codex-plugin/marketplace.json" {
+            has_codex_plugin = true;
+            inv.manifests_found.push(rel.clone());
+        } else if lower == ".cursor-plugin/plugin.json" {
+            has_cursor_plugin = true;
+            inv.manifests_found.push(rel.clone());
+        } else if lower == "plugin.json" {
+            has_root_plugin = true;
+            inv.manifests_found.push(rel.clone());
+        } else if lower == ".antigravity-plugin/plugin.json" || lower == ".gemini-plugin/plugin.json" {
+            has_antigravity_plugin = true;
+            inv.manifests_found.push(rel.clone());
+        } else if lower == "gemini-extension.json" {
+            has_gemini = true;
+            inv.manifests_found.push(rel.clone());
+        } else if lower == ".github/plugin/plugin.json" {
+            has_copilot = true;
+            inv.manifests_found.push(rel.clone());
+        }
+
+        if lower == "hooks/hooks.json" || lower.ends_with("/hooks/hooks.json") || lower.starts_with("hooks/") {
+            if !inv.manifests_found.contains(rel) && file_name == "hooks.json" {
+                inv.manifests_found.push(rel.clone());
+            }
+            inv.hook_files.push(rel.clone());
+        }
+
+        if file_name == ".mcp.json" || file_name == "mcp.json" || file_name == "mcp-tools.json" {
+            if !inv.manifests_found.contains(rel) {
+                inv.manifests_found.push(rel.clone());
+            }
+            inv.mcp_files.push(rel.clone());
+        }
+
+        if lower == "skill.md" || lower.ends_with("/skill.md") {
+            inv.skills_found.push(rel.clone());
+        }
+
+        if matches!(
+            file_name,
+            "package-lock.json"
+                | "pnpm-lock.yaml"
+                | "yarn.lock"
+                | "uv.lock"
+                | "requirements.txt"
+                | "cargo.lock"
+                | "poetry.lock"
+        ) {
+            inv.lockfiles.push(rel.clone());
+            if file_name == "pnpm-lock.yaml" || file_name == "yarn.lock" {
+                has_pnpm_or_yarn = true;
+            }
+            if file_name == "requirements.txt" || file_name == "uv.lock" {
+                has_python_deps = true;
+            }
+        }
+
+        if file_name == ".env.example" || file_name == ".env.template" {
+            has_env_example = true;
+        }
+
+        if !lower.starts_with("tests/")
+            && !lower.contains("/fixtures/")
+            && (lower.ends_with(".py")
+                || lower.ends_with(".sh")
+                || lower.ends_with(".ps1")
+                || lower.ends_with(".js")
+                || lower.ends_with(".mjs")
+                || lower.ends_with(".cjs")
+                || lower.ends_with(".ts"))
+        {
+            inv.script_files.push(rel.clone());
+        }
+    }
+
+    // Parse marketplace.json and plugin.json metadata for native CLI installation
+    let mp_path = src_dir.join(".claude-plugin/marketplace.json");
+    if mp_path.is_file()
+        && let Ok(raw) = std::fs::read_to_string(&mp_path)
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+    {
+        if let Some(name) = val.get("name").and_then(|v| v.as_str()) {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                inv.marketplace_name = Some(trimmed.to_string());
+            }
+        }
+        if let Some(plugins) = val.get("plugins").and_then(|v| v.as_array()) {
+            for p in plugins {
+                if let Some(pname) = p.get("name").and_then(|v| v.as_str()) {
+                    let trimmed = pname.trim();
+                    if !trimmed.is_empty() && !inv.marketplace_plugins.contains(&trimmed.to_string()) {
+                        inv.marketplace_plugins.push(trimmed.to_string());
+                    }
+                }
+            }
+        }
+    }
+    for rel_plugin in [
+        ".claude-plugin/plugin.json",
+        ".codex-plugin/plugin.json",
+        "plugin.json",
+        ".github/plugin/plugin.json",
+    ] {
+        let p = src_dir.join(rel_plugin);
+        if p.is_file()
+            && let Ok(raw) = std::fs::read_to_string(&p)
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+            && let Some(pname) = val.get("name").and_then(|v| v.as_str())
+        {
+            let trimmed = pname.trim().to_string();
+            if !trimmed.is_empty() && !inv.marketplace_plugins.contains(&trimmed) {
+                inv.marketplace_plugins.push(trimmed);
+            }
+        }
+    }
+
+    let has_skills = !inv.skills_found.is_empty();
+    let has_any_plugin = has_claude_plugin
+        || has_claude_marketplace
+        || has_codex_plugin
+        || has_cursor_plugin
+        || has_root_plugin
+        || has_antigravity_plugin
+        || has_gemini
+        || has_copilot;
+
+    inv.detected_kind = if has_any_plugin {
+        "plugin".into()
+    } else if inv.skills_found.len() > 1 {
+        "multi_skill_repo".into()
+    } else if inv.skills_found.len() == 1 {
+        "single_skill".into()
+    } else {
+        "mcp_or_code_repo".into()
+    };
+
+    if has_claude_plugin || has_claude_marketplace || has_skills {
+        inv.compatible_harnesses.push("claude-code".into());
+    }
+    if has_codex_plugin || has_claude_marketplace || has_skills {
+        inv.compatible_harnesses.push("codex".into());
+    }
+    if has_root_plugin || has_antigravity_plugin || has_claude_plugin || (!has_any_plugin && has_skills) {
+        inv.compatible_harnesses.push("antigravity-cli".into());
+    }
+    if has_gemini || has_skills {
+        inv.compatible_harnesses.push("gemini-cli".into());
+    }
+    if has_copilot || has_claude_plugin || has_skills {
+        inv.compatible_harnesses.push("github-copilot".into());
+    }
+
+    if has_pnpm_or_yarn {
+        inv.manual_setup_hints.push(
+            "pnpm/yarn lockfile detected: plugin CLI install does not auto-install workspace dependencies.".into(),
+        );
+    }
+    if has_python_deps {
+        inv.manual_setup_hints.push(
+            "Python requirements/uv.lock detected: verify runtime virtual environment setup before executing MCP/scripts.".into(),
+        );
+    }
+    if has_env_example {
+        inv.manual_setup_hints.push(
+            ".env.example found: configure required API keys/environment variables manually after install.".into(),
+        );
+    }
+    if !inv.mcp_files.is_empty() {
+        inv.manual_setup_hints.push(format!(
+            "MCP server descriptors present ({}): review server command & transport.",
+            inv.mcp_files.join(", ")
+        ));
+    }
+    if !inv.hook_files.is_empty() {
+        inv.manual_setup_hints.push(format!(
+            "Hook definitions present ({}): inspect hook triggers before enabling.",
+            inv.hook_files.join(", ")
+        ));
+    }
+
+    inv
+}
+
+fn infer_repo_proposed_slug(
+    src_dir: &Path,
+    inventory: &RepoInventory,
+    source_locator: &str,
+    requested_subpath: Option<&str>,
+    replaces_slug: Option<&str>,
+) -> String {
+    if let Some(rep) = replaces_slug {
+        return rep.to_string();
+    }
+    if let Some(sub) = requested_subpath {
+        let skill_path = if sub.ends_with("SKILL.md") {
+            src_dir.join(sub)
+        } else {
+            src_dir.join(sub).join("SKILL.md")
+        };
+        if let Ok(raw) = std::fs::read_to_string(&skill_path)
+            && let Ok(parsed) = parse_skill_md(&raw)
+            && let Ok((slug, _)) = SkillSlug::parse_lenient(&parsed.frontmatter.name, None)
+        {
+            return slug.to_string();
+        }
+    }
+    if let Some(first_plugin) = inventory.marketplace_plugins.first()
+        && let Ok((slug, _)) = SkillSlug::parse_lenient(first_plugin, None)
+    {
+        return slug.to_string();
+    }
+    if let Some(mp_name) = &inventory.marketplace_name
+        && let Ok((slug, _)) = SkillSlug::parse_lenient(mp_name, None)
+    {
+        return slug.to_string();
+    }
+    if inventory.skills_found.len() == 1
+        && let Some(rel) = inventory.skills_found.first()
+        && let Ok(raw) = std::fs::read_to_string(src_dir.join(rel))
+        && let Ok(parsed) = parse_skill_md(&raw)
+        && let Ok((slug, _)) = SkillSlug::parse_lenient(&parsed.frontmatter.name, None)
+    {
+        return slug.to_string();
+    }
+    let locator_tail = source_locator
+        .trim_end_matches('/')
+        .trim_end_matches(".git")
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("repo");
+    SkillSlug::parse_lenient(locator_tail, Some("repo"))
+        .map(|(s, _)| s.to_string())
+        .unwrap_or_else(|_| "quarantine-repo".into())
+}
+
 #[allow(clippy::too_many_arguments)]
-fn stage_and_scan_item(
+fn stage_full_repo_item(
     db: &VaultDb,
     layout: &VaultLayout,
     config: &GlobalConfig,
     registry: &AdaptersRegistry,
     engine: &RuleEngine,
     item_id: &str,
-    staged_dir: &Path,
+    src_dir: &Path,
     source_type: &str,
     source_locator: &str,
     source_url: Option<&str>,
     source_ref: Option<&str>,
     source_commit: Option<&str>,
-    source_skill_path: Option<String>,
+    requested_subpath: Option<String>,
     replaces_slug: Option<&str>,
-    original_abs_dir: Option<&Path>,
 ) -> Result<QuarantineDetail> {
-    let md_path = staged_dir.join("SKILL.md");
-    let raw_md = std::fs::read_to_string(&md_path)?;
-    let parsed = parse_skill_md(&raw_md)?;
-    let folder_hint = original_abs_dir.and_then(|p| p.file_name()).and_then(|n| n.to_str());
-    let (slug, _) = SkillSlug::parse_lenient(&parsed.frontmatter.name, folder_hint)?;
-
-    let proposed_slug = replaces_slug
-        .map(str::to_string)
-        .unwrap_or_else(|| slug.to_string());
+    let inventory = classify_repo(src_dir, false);
+    let proposed_slug = infer_repo_proposed_slug(
+        src_dir,
+        &inventory,
+        source_locator,
+        requested_subpath.as_deref(),
+        replaces_slug,
+    );
 
     let baselines = db.list_baselines_for_skill(&proposed_slug)?;
-    let scan_report = scan_skill_dir(staged_dir, engine, &baselines)?;
+    let scan_report = scan_skill_dir(src_dir, engine, &baselines)?;
     let resolved_targets = registry.resolve_all();
-    let lint_issues = lint_single_skill(&proposed_slug, staged_dir, &[], &resolved_targets, config);
-    let staged_hash = compute_skill_hash(staged_dir)?;
+    let lint_issues = if src_dir.join("SKILL.md").is_file() {
+        lint_single_skill(&proposed_slug, src_dir, &[], &resolved_targets, config)
+    } else {
+        Vec::new()
+    };
+    let staged_hash = compute_skill_hash(src_dir)?;
+
+    let source_skill_path = requested_subpath.or_else(|| inventory.skills_found.first().cloned());
 
     let record = QuarantineItemRecord {
         id: item_id.to_string(),
@@ -386,7 +748,7 @@ fn stage_and_scan_item(
     };
     db.insert_quarantine_item(&record)?;
 
-    let total_size_bytes: i64 = collect_regular_files_sorted(staged_dir)
+    let total_size_bytes: i64 = collect_repo_files_sorted(src_dir)
         .unwrap_or_default()
         .iter()
         .filter_map(|(_, abs)| std::fs::metadata(abs).ok().map(|m| m.len() as i64))
@@ -395,6 +757,8 @@ fn stage_and_scan_item(
         "github" | "git" => "git",
         _ => "local_copy",
     };
+    let inv_json = serde_json::to_string(&inventory)
+        .map_err(|e| SkillError::Serialization(e.to_string()))?;
     db.upsert_quarantine_entry(&QuarantineEntryRecord {
         id: record.id.clone(),
         input_kind: entry_kind.to_string(),
@@ -404,9 +768,18 @@ fn stage_and_scan_item(
         latest_scan_run_id: None,
         created_at: record.created_at.clone(),
         expires_at: now_plus_days_rfc3339(30),
+        repo_inventory_json: Some(inv_json),
     })?;
 
-    build_quarantine_detail(layout, config, registry, record, Some(scan_report), Some(lint_issues))
+    build_quarantine_detail(
+        layout,
+        config,
+        registry,
+        record,
+        Some(scan_report),
+        Some(lint_issues),
+        Some(inventory),
+    )
 }
 
 pub fn get_quarantine_detail(
@@ -420,7 +793,11 @@ pub fn get_quarantine_detail(
     let record = db
         .get_quarantine_item(id)?
         .ok_or_else(|| SkillError::NotFound(format!("quarantine item '{}'", id)))?;
-    build_quarantine_detail(layout, config, registry, record, None, None)
+    let pre_inv = db
+        .get_quarantine_entry(id)?
+        .and_then(|e| e.repo_inventory_json)
+        .and_then(|raw| serde_json::from_str::<RepoInventory>(&raw).ok());
+    build_quarantine_detail(layout, config, registry, record, None, None, pre_inv)
 }
 
 fn build_quarantine_detail(
@@ -430,8 +807,9 @@ fn build_quarantine_detail(
     record: QuarantineItemRecord,
     pre_scan: Option<ScanReport>,
     pre_lint: Option<Vec<LintIssue>>,
+    pre_inventory: Option<RepoInventory>,
 ) -> Result<QuarantineDetail> {
-    let staged_dir = layout.quarantine_item_dir(&record.id).join("staged");
+    let content_dir = layout.resolve_quarantine_content_dir(&record.id);
     let scan_report = match pre_scan {
         Some(s) => s,
         None => serde_json::from_str(&record.scan_report_json)
@@ -439,19 +817,30 @@ fn build_quarantine_detail(
     };
     let lint_issues = match pre_lint {
         Some(l) => l,
-        None => {
+        None if content_dir.join("SKILL.md").is_file() => {
             let resolved = registry.resolve_all();
-            lint_single_skill(&record.proposed_slug, &staged_dir, &[], &resolved, config)
+            lint_single_skill(&record.proposed_slug, &content_dir, &[], &resolved, config)
         }
+        None => Vec::new(),
     };
-    let files: Vec<String> = if staged_dir.exists() {
-        collect_regular_files_sorted(&staged_dir)?
+    let files: Vec<String> = if content_dir.exists() {
+        collect_regular_files_sorted(&content_dir)?
             .into_iter()
             .map(|(rel, _)| rel)
             .collect()
     } else {
         Vec::new()
     };
+    let repo_inventory = pre_inventory.or_else(|| {
+        if content_dir.exists() {
+            let is_md = record.source_type == "local"
+                && files.len() == 1
+                && files[0].to_ascii_lowercase().ends_with(".md");
+            Some(classify_repo(&content_dir, is_md))
+        } else {
+            None
+        }
+    });
 
     Ok(QuarantineDetail {
         item: record,
@@ -461,11 +850,12 @@ fn build_quarantine_detail(
         update_diff: None,
         token_delta: None,
         new_findings: Vec::new(),
+        repo_inventory,
     })
 }
 
-/// Stages a standalone Markdown skill file (max 5 MiB) into `~/.skilldeck/quarantine/<uuid>/staged/`
-/// with a 30-day TTL and static preflight scan (`v0.6.0` §5.1).
+/// Stages a standalone Markdown skill file (max 5 MiB) into `~/.skilldeck/quarantine/<uuid>/src/<name>`
+/// with a 30-day TTL and static preflight scan (`v0.6.1` §2.1).
 pub fn ingest_markdown_into_quarantine(
     db: &VaultDb,
     layout: &VaultLayout,
@@ -483,8 +873,8 @@ pub fn ingest_markdown_into_quarantine(
     layout.ensure_dirs()?;
     let item_id = new_uuid_v7();
     let item_root = layout.quarantine_item_dir(&item_id);
-    let staged_dir = item_root.join("staged");
-    std::fs::create_dir_all(&staged_dir)?;
+    let src_dir = item_root.join("src");
+    std::fs::create_dir_all(&src_dir)?;
     let safe_label = filename
         .trim()
         .chars()
@@ -497,11 +887,13 @@ pub fn ingest_markdown_into_quarantine(
         })
         .collect::<String>();
     let label = if safe_label.is_empty() {
-        "skill.md".to_string()
+        "SKILL.md".to_string()
+    } else if !safe_label.to_ascii_lowercase().ends_with(".md") {
+        format!("{}.md", safe_label)
     } else {
         safe_label
     };
-    std::fs::write(staged_dir.join("SKILL.md"), content)?;
+    std::fs::write(src_dir.join(&label), content)?;
 
     let engine = RuleEngine::load_with_user_dir(Some(&layout.rules_dir()))?;
     let parsed = parse_skill_md(content);
@@ -513,11 +905,18 @@ pub fn ingest_markdown_into_quarantine(
         .unwrap_or_else(|| "markdown-skill".to_string());
 
     let baselines = db.list_baselines_for_skill(&proposed_slug)?;
-    let scan_report = scan_skill_dir(&staged_dir, &engine, &baselines)?;
+    let scan_report = scan_skill_dir(&src_dir, &engine, &baselines)?;
     let resolved = registry.resolve_all();
-    let lint_issues = lint_single_skill(&proposed_slug, &staged_dir, &[], &resolved, config);
-    let staged_hash = compute_skill_hash(&staged_dir)?;
+    let lint_issues = if src_dir.join("SKILL.md").is_file() {
+        lint_single_skill(&proposed_slug, &src_dir, &[], &resolved, config)
+    } else {
+        Vec::new()
+    };
+    let staged_hash = compute_skill_hash(&src_dir)?;
     let now = now_rfc3339();
+    let inventory = classify_repo(&src_dir, true);
+    let inv_json = serde_json::to_string(&inventory)
+        .map_err(|e| SkillError::Serialization(e.to_string()))?;
 
     let record = QuarantineItemRecord {
         id: item_id.clone(),
@@ -527,7 +926,7 @@ pub fn ingest_markdown_into_quarantine(
         source_url: None,
         source_ref: None,
         source_commit: None,
-        source_skill_path: Some("SKILL.md".into()),
+        source_skill_path: Some(label.clone()),
         staged_hash,
         scan_report_json: serde_json::to_string(&scan_report)
             .map_err(|e| SkillError::Serialization(e.to_string()))?,
@@ -545,9 +944,18 @@ pub fn ingest_markdown_into_quarantine(
         latest_scan_run_id: None,
         created_at: now,
         expires_at: now_plus_days_rfc3339(30),
+        repo_inventory_json: Some(inv_json),
     })?;
 
-    build_quarantine_detail(layout, config, registry, record, Some(scan_report), Some(lint_issues))
+    build_quarantine_detail(
+        layout,
+        config,
+        registry,
+        record,
+        Some(scan_report),
+        Some(lint_issues),
+        Some(inventory),
+    )
 }
 
 pub fn reject_quarantine_item(db: &VaultDb, layout: &VaultLayout, id: &str) -> Result<bool> {
@@ -972,7 +1380,7 @@ mod tests {
     }
 
     #[test]
-    fn root_skill_allowlist_strips_repo_scaffolding() {
+    fn full_repo_quarantine_preserves_manifests_and_strips_vendor() {
         let tmp = tempdir().unwrap();
         let layout = VaultLayout::from_home(tmp.path().join("vault")).unwrap();
         layout.ensure_dirs().unwrap();
@@ -982,12 +1390,18 @@ mod tests {
 
         let repo = tmp.path().join("mock-repo");
         std::fs::create_dir_all(repo.join("scripts")).unwrap();
+        std::fs::create_dir_all(repo.join(".claude-plugin")).unwrap();
+        std::fs::create_dir_all(repo.join("hooks")).unwrap();
         std::fs::create_dir_all(repo.join("node_modules/pkg")).unwrap();
-        std::fs::create_dir_all(repo.join(".github/workflows")).unwrap();
+        std::fs::write(
+            repo.join(".claude-plugin/marketplace.json"),
+            r#"{"name":"demo-mp","plugins":[{"name":"demo-plugin","source":"./"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(repo.join("hooks/hooks.json"), r#"{"hooks":{}}"#).unwrap();
         std::fs::write(repo.join("SKILL.md"), "---\nname: clean-root\ndescription: ok\n---\nhi\n").unwrap();
         std::fs::write(repo.join("scripts/helper.py"), "print('ok')\n").unwrap();
         std::fs::write(repo.join("node_modules/pkg/index.js"), "module.exports = 1;\n").unwrap();
-        std::fs::write(repo.join(".github/workflows/ci.yml"), "name: ci\n").unwrap();
         std::fs::write(repo.join("README.md"), "# Repo readme\n").unwrap();
 
         let outcome = ingest_into_quarantine(
@@ -1012,10 +1426,53 @@ mod tests {
         assert_eq!(items.len(), 1);
         let files = &items[0].files;
         assert!(files.contains(&"SKILL.md".to_string()));
+        assert!(files.contains(&".claude-plugin/marketplace.json".to_string()));
+        assert!(files.contains(&"hooks/hooks.json".to_string()));
         assert!(files.contains(&"scripts/helper.py".to_string()));
+        assert!(files.contains(&"README.md".to_string()));
         assert!(!files.iter().any(|f| f.contains("node_modules")));
-        assert!(!files.iter().any(|f| f.contains(".github")));
-        assert!(!files.contains(&"README.md".to_string()));
+        let inv = items[0].repo_inventory.as_ref().expect("repo_inventory");
+        assert_eq!(inv.detected_kind, "plugin");
+        assert_eq!(inv.marketplace_name.as_deref(), Some("demo-mp"));
+        assert_eq!(inv.marketplace_plugins, vec!["demo-plugin".to_string()]);
+    }
+
+    #[test]
+    fn ingest_allows_skill_less_mcp_repo() {
+        let tmp = tempdir().unwrap();
+        let layout = VaultLayout::from_home(tmp.path().join("vault")).unwrap();
+        layout.ensure_dirs().unwrap();
+        let db = VaultDb::open_in_memory().unwrap();
+        let config = GlobalConfig::default();
+        let registry = AdaptersRegistry { targets: vec![] };
+
+        let repo = tmp.path().join("mcp-repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join(".mcp.json"), r#"{"mcpServers":{"demo":{"command":"npx"}}}"#).unwrap();
+        std::fs::write(repo.join("package.json"), r#"{"name":"demo-mcp","version":"1.0.0"}"#).unwrap();
+
+        let outcome = ingest_into_quarantine(
+            &db,
+            &layout,
+            &config,
+            &registry,
+            &IngestRequest {
+                source: repo.to_string_lossy().to_string(),
+                source_type: Some("local".into()),
+                ref_name: None,
+                skill_path: None,
+                replaces_slug: None,
+                allow_multi: false,
+            },
+        )
+        .unwrap();
+        let IngestOutcome::Staged { items } = outcome else {
+            panic!("expected staged");
+        };
+        assert_eq!(items.len(), 1);
+        let inv = items[0].repo_inventory.as_ref().unwrap();
+        assert_eq!(inv.detected_kind, "mcp_or_code_repo");
+        assert!(inv.mcp_files.contains(&".mcp.json".to_string()));
     }
 
     #[test]

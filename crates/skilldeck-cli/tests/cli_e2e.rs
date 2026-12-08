@@ -30,7 +30,12 @@ fn cli_quarantine_markdown_list_and_delete_json_roundtrip() {
 
     let stage_out = Command::new(bin)
         .env("SKILLDECK_HOME", &home)
-        .args(["--json", "quarantine", "markdown", &md_path.to_string_lossy()])
+        .args([
+            "--json",
+            "quarantine",
+            "markdown",
+            &md_path.to_string_lossy(),
+        ])
         .output()
         .unwrap();
     assert!(
@@ -154,7 +159,11 @@ fn cli_marketplace_list_and_policy_gates_work() {
     let harnesses = list_json["data"]["harnesses"].as_array().unwrap();
     assert!(harnesses.iter().any(|h| h["harness_id"] == "claude-code"));
     assert!(harnesses.iter().any(|h| h["harness_id"] == "gemini-cli"));
-    assert!(harnesses.iter().any(|h| h["harness_id"] == "github-copilot"));
+    assert!(
+        harnesses
+            .iter()
+            .any(|h| h["harness_id"] == "github-copilot")
+    );
 
     let deny_out = Command::new(bin)
         .env("SKILLDECK_HOME", &home)
@@ -174,7 +183,12 @@ fn cli_marketplace_list_and_policy_gates_work() {
     .unwrap();
     let stage_out = Command::new(bin)
         .env("SKILLDECK_HOME", &home)
-        .args(["--json", "quarantine", "markdown", &risky_md.to_string_lossy()])
+        .args([
+            "--json",
+            "quarantine",
+            "markdown",
+            &risky_md.to_string_lossy(),
+        ])
         .output()
         .unwrap();
     assert!(stage_out.status.success());

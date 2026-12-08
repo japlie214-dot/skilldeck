@@ -245,6 +245,10 @@ CREATE TABLE marketplaces (
 CREATE INDEX idx_marketplaces_harness ON marketplaces(harness_id);
 "#;
 
+const MIGRATION_6_SQL: &str = r#"
+ALTER TABLE quarantine_entries ADD COLUMN repo_inventory_json TEXT;
+"#;
+
 static MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
     Migrations::from_iter([
         M::up(MIGRATION_1_SQL),
@@ -252,6 +256,7 @@ static MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
         M::up(MIGRATION_3_SQL),
         M::up(MIGRATION_4_SQL),
         M::up(MIGRATION_5_SQL),
+        M::up(MIGRATION_6_SQL),
     ])
 });
 
@@ -371,6 +376,8 @@ pub struct QuarantineEntryRecord {
     pub latest_scan_run_id: Option<String>,
     pub created_at: String,
     pub expires_at: String,
+    #[serde(default)]
+    pub repo_inventory_json: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1007,11 +1014,12 @@ impl VaultDb {
             r#"
             INSERT INTO quarantine_entries (
                 id, input_kind, source_label, local_path, size_bytes,
-                latest_scan_run_id, created_at, expires_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                latest_scan_run_id, created_at, expires_at, repo_inventory_json
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
             ON CONFLICT(id) DO UPDATE SET
                 size_bytes = excluded.size_bytes,
-                latest_scan_run_id = excluded.latest_scan_run_id
+                latest_scan_run_id = excluded.latest_scan_run_id,
+                repo_inventory_json = COALESCE(excluded.repo_inventory_json, quarantine_entries.repo_inventory_json)
             "#,
             params![
                 entry.id,
@@ -1022,7 +1030,16 @@ impl VaultDb {
                 entry.latest_scan_run_id,
                 entry.created_at,
                 entry.expires_at,
+                entry.repo_inventory_json,
             ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_quarantine_inventory(&self, id: &str, repo_inventory_json: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE quarantine_entries SET repo_inventory_json = ?2 WHERE id = ?1",
+            params![id, repo_inventory_json],
         )?;
         Ok(())
     }
@@ -1032,7 +1049,7 @@ impl VaultDb {
             .query_row(
                 r#"
                 SELECT id, input_kind, source_label, local_path, size_bytes,
-                       latest_scan_run_id, created_at, expires_at
+                       latest_scan_run_id, created_at, expires_at, repo_inventory_json
                 FROM quarantine_entries WHERE id = ?1
                 "#,
                 params![id],
@@ -1046,7 +1063,7 @@ impl VaultDb {
         let mut stmt = self.conn.prepare(
             r#"
             SELECT id, input_kind, source_label, local_path, size_bytes,
-                   latest_scan_run_id, created_at, expires_at
+                   latest_scan_run_id, created_at, expires_at, repo_inventory_json
             FROM quarantine_entries ORDER BY created_at DESC
             "#,
         )?;
@@ -1058,7 +1075,7 @@ impl VaultDb {
         let mut stmt = self.conn.prepare(
             r#"
             SELECT id, input_kind, source_label, local_path, size_bytes,
-                   latest_scan_run_id, created_at, expires_at
+                   latest_scan_run_id, created_at, expires_at, repo_inventory_json
             FROM quarantine_entries WHERE expires_at <= ?1
             "#,
         )?;
@@ -1582,6 +1599,7 @@ fn row_to_quarantine_entry(r: &rusqlite::Row<'_>) -> rusqlite::Result<Quarantine
         latest_scan_run_id: r.get(5)?,
         created_at: r.get(6)?,
         expires_at: r.get(7)?,
+        repo_inventory_json: r.get(8)?,
     })
 }
 
@@ -1794,6 +1812,7 @@ mod tests {
             latest_scan_run_id: Some(run.id.clone()),
             created_at: "2020-01-01T00:00:00Z".into(),
             expires_at: "2020-02-01T00:00:00Z".into(),
+            repo_inventory_json: Some("{\"detected_kind\":\"markdown_file\"}".into()),
         })
         .unwrap();
         db.upsert_quarantine_entry(&QuarantineEntryRecord {
@@ -1805,11 +1824,19 @@ mod tests {
             latest_scan_run_id: None,
             created_at: now_rfc3339(),
             expires_at: now_plus_days_rfc3339(30),
+            repo_inventory_json: None,
         })
         .unwrap();
         let expired = db.list_expired_quarantine_entries(&now_rfc3339()).unwrap();
         assert_eq!(expired.len(), 1);
         assert_eq!(expired[0].id, "q-expired");
+        db.update_quarantine_inventory("q-fresh", "{\"detected_kind\":\"plugin\"}")
+            .unwrap();
+        let fresh = db.get_quarantine_entry("q-fresh").unwrap().unwrap();
+        assert_eq!(
+            fresh.repo_inventory_json.as_deref(),
+            Some("{\"detected_kind\":\"plugin\"}")
+        );
         assert!(db.delete_quarantine_entry("q-expired").unwrap());
         assert_eq!(db.quarantine_entry_count().unwrap(), 1);
     }

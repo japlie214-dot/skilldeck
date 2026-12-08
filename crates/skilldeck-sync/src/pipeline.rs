@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -15,12 +15,14 @@ use skilldeck_lint::{
 };
 
 use crate::hash::{collect_regular_files_sorted, compute_skill_hash};
+use crate::ingest::{RepoInventory, classify_repo};
 use crate::tools::{
     is_wdac_policy_block, opengrep_binary_path, opengrep_hooks_rules_path, opengrep_rules_dir,
     skillspector_binary_path, trivy_binary_path,
 };
 
 const ENGINE_TIMEOUT_SECS: u64 = 90;
+const SKILLSPECTOR_TIMEOUT_SECS: u64 = 35;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -129,6 +131,7 @@ async fn run_sarif_command(
     args: Vec<String>,
     sarif_file: Option<&Path>,
     target_root: &Path,
+    timeout_secs: u64,
 ) -> (Vec<NormalizedFinding>, EngineRunStatus) {
     if !bin.is_file() {
         return (
@@ -149,7 +152,7 @@ async fn run_sarif_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let output = match tokio::time::timeout(Duration::from_secs(ENGINE_TIMEOUT_SECS), cmd.output())
+    let output = match tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output())
         .await
     {
         Ok(Ok(out)) => out,
@@ -177,7 +180,7 @@ async fn run_sarif_command(
                     engine: engine.to_string(),
                     status: "failed".into(),
                     findings_count: 0,
-                    note: Some(format!("{} timed out after {}s", engine, ENGINE_TIMEOUT_SECS)),
+                    note: Some(format!("{} timed out after {}s", engine, timeout_secs)),
                 },
             );
         }
@@ -362,17 +365,74 @@ pub async fn run_stage1_scan(
     let sp_bin = skillspector_binary_path(layout);
     let trivy_bin = trivy_binary_path(layout);
     let og_bin = opengrep_binary_path(layout);
+    let repo_inv: RepoInventory = classify_repo(scan_root, target_path.is_file());
+
+    let sp_target: Option<(PathBuf, bool)> = if !planned.contains(&"SkillSpector") {
+        None
+    } else if target_path.is_file() || scan_root.join("SKILL.md").is_file() {
+        Some((target_path.to_path_buf(), false))
+    } else if scan_root.join("skills").is_dir() && !repo_inv.skills_found.is_empty() {
+        let direct_subskills = std::fs::read_dir(scan_root.join("skills"))
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| e.path().join("SKILL.md").is_file());
+        if direct_subskills {
+            Some((scan_root.join("skills"), true))
+        } else {
+            repo_inv.skills_found.first().and_then(|rel| {
+                scan_root.join(rel).parent().map(|p| (p.to_path_buf(), false))
+            })
+        }
+    } else if let Some(rel) = repo_inv.skills_found.first() {
+        scan_root.join(rel).parent().map(|p| (p.to_path_buf(), false))
+    } else if !repo_inv.mcp_files.is_empty() {
+        Some((scan_root.to_path_buf(), false))
+    } else {
+        None
+    };
 
     let sp_fut = async {
-        if planned.contains(&"SkillSpector") {
-            let args = vec![
+        if let Some((sp_path, recursive)) = sp_target {
+            let mut args = vec![
                 "scan".to_string(),
-                target_path.to_string_lossy().to_string(),
+                sp_path.to_string_lossy().to_string(),
                 "--no-llm".to_string(),
                 "--format".to_string(),
                 "sarif".to_string(),
             ];
-            Some(run_sarif_command("SkillSpector", &sp_bin, args, None, scan_root).await)
+            if recursive {
+                args.push("--recursive".to_string());
+            }
+            Some(
+                run_sarif_command(
+                    "SkillSpector",
+                    &sp_bin,
+                    args,
+                    None,
+                    scan_root,
+                    SKILLSPECTOR_TIMEOUT_SECS,
+                )
+                .await,
+            )
+        } else if planned.contains(&"SkillSpector") {
+            let status = if !sp_bin.is_file() {
+                EngineRunStatus {
+                    engine: "SkillSpector".into(),
+                    status: "unavailable".into(),
+                    findings_count: 0,
+                    note: Some("SkillSpector not installed under ~/.skilldeck/tools/".into()),
+                }
+            } else {
+                EngineRunStatus {
+                    engine: "SkillSpector".into(),
+                    status: "skipped".into(),
+                    findings_count: 0,
+                    note: Some("No SKILL.md or MCP descriptor found inside src/".into()),
+                }
+            };
+            Some((Vec::new(), status))
         } else {
             None
         }
@@ -386,12 +446,24 @@ pub async fn run_stage1_scan(
                 "sarif".to_string(),
                 "--scanners".to_string(),
                 "vuln,misconfig,secret".to_string(),
+                "--skip-dirs".to_string(),
+                "node_modules,target,.venv,dist,.git".to_string(),
                 "--quiet".to_string(),
                 "--output".to_string(),
                 trivy_sarif.to_string_lossy().to_string(),
                 scan_root.to_string_lossy().to_string(),
             ];
-            Some(run_sarif_command("Trivy", &trivy_bin, args, Some(&trivy_sarif), scan_root).await)
+            Some(
+                run_sarif_command(
+                    "Trivy",
+                    &trivy_bin,
+                    args,
+                    Some(&trivy_sarif),
+                    scan_root,
+                    ENGINE_TIMEOUT_SECS,
+                )
+                .await,
+            )
         } else {
             None
         }
@@ -414,6 +486,14 @@ pub async fn run_stage1_scan(
                 "--sarif".to_string(),
                 "--no-git-ignore".to_string(),
                 "--quiet".to_string(),
+                "--exclude".to_string(),
+                "node_modules".to_string(),
+                "--exclude".to_string(),
+                "dist".to_string(),
+                "--exclude".to_string(),
+                "target".to_string(),
+                "--exclude".to_string(),
+                "tests/fixtures".to_string(),
                 "--output".to_string(),
                 og_sarif.to_string_lossy().to_string(),
             ];
@@ -426,7 +506,17 @@ pub async fn run_stage1_scan(
                 args.push(hooks_path.to_string_lossy().to_string());
             }
             args.push(scan_root.to_string_lossy().to_string());
-            Some(run_sarif_command("Opengrep", &og_bin, args, Some(&og_sarif), scan_root).await)
+            Some(
+                run_sarif_command(
+                    "Opengrep",
+                    &og_bin,
+                    args,
+                    Some(&og_sarif),
+                    scan_root,
+                    ENGINE_TIMEOUT_SECS,
+                )
+                .await,
+            )
         } else {
             None
         }

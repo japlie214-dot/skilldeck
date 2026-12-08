@@ -20,25 +20,26 @@ pub use hash::{
 };
 pub use ingest::{
     DiscoveredSkillCandidate, IngestOutcome, IngestRequest, ParsedSource, QuarantineDetail,
-    extract_archive_safe, get_quarantine_detail, ingest_into_quarantine,
-    ingest_markdown_into_quarantine, parse_source_spec, purge_expired_quarantine,
-    reject_quarantine_item,
+    RepoInventory, classify_repo, extract_archive_safe, get_quarantine_detail,
+    ingest_into_quarantine, ingest_markdown_into_quarantine, parse_source_spec,
+    purge_expired_quarantine, reject_quarantine_item,
 };
 pub use inventory::{
     IndependentDiscoveryResult, IndependentSkillEntry, file_modified_iso, scan_independent_skills,
 };
 pub use llm_review::{
-    ApiProviderOption, CliHarnessStatus, LlmVerdictReport, SanitizedCliSpec,
-    build_bounded_review_prompt, build_cli_invocation_spec, detect_api_providers,
-    detect_cli_harnesses, isolation_badge_for_harness, parse_llm_verdict_json,
-    run_stage2_llm_review,
+    ApiProviderOption, CliHarnessStatus, FieldNewRisk, FindingAnnotation, LlmVerdictReport,
+    SanitizedCliSpec, build_bounded_review_prompt, build_cli_invocation_spec,
+    build_roaming_cli_invocation_spec, detect_api_providers, detect_cli_harnesses,
+    isolation_badge_for_harness, parse_llm_verdict_json, run_stage2_llm_review,
 };
 pub use marketplace::{
     CliExecutionResult, CompatibleHarnessOption, HarnessCapability, MarketplaceOpResponse,
     MarketplacesOverview, NativeCliCommandSpec, OrchestratorMode, build_install_commands,
     build_uninstall_command, build_update_commands, detect_compatible_harnesses,
     enforce_quarantine_verdict_gate, ensure_native_cli_supported, execute_cli_spec,
-    list_harness_capabilities, resolve_marketplace_cli, run_cli_specs, sync_marketplaces_from_disk,
+    list_harness_capabilities, resolve_default_marketplace_plugin, resolve_marketplace_cli,
+    run_cli_specs, sync_marketplaces_from_disk,
 };
 pub use pipeline::{
     EngineRunStatus, Stage1ScanOutcome, TargetShape, detect_target_shape, run_stage1_scan,

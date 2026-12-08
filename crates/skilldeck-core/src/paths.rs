@@ -71,6 +71,24 @@ impl VaultLayout {
         self.quarantine_dir().join(id)
     }
 
+    pub fn quarantine_src_dir(&self, id: &str) -> PathBuf {
+        self.quarantine_item_dir(id).join("src")
+    }
+
+    /// Resolves the Quarantine item's working source directory (`v0.6.1` `src/` with legacy `staged/` fallback).
+    pub fn resolve_quarantine_content_dir(&self, id: &str) -> PathBuf {
+        let item_dir = self.quarantine_item_dir(id);
+        let src = item_dir.join("src");
+        if src.exists() {
+            return src;
+        }
+        let staged = item_dir.join("staged");
+        if staged.exists() {
+            return staged;
+        }
+        src
+    }
+
     pub fn rules_dir(&self) -> PathBuf {
         self.home.join("rules")
     }

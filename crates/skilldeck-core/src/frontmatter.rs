@@ -76,7 +76,7 @@ pub struct SkillFrontmatter {
     #[serde(rename = "allowed-tools", default, skip_serializing_if = "Option::is_none")]
     pub allowed_tools: Option<AllowedTools>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub metadata: BTreeMap<String, String>,
+    pub metadata: BTreeMap<String, serde_yaml_ng::Value>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_yaml_ng::Value>,
 }
@@ -86,7 +86,7 @@ impl SkillFrontmatter {
     /// or top-level frontmatter extension fields.
     pub fn creator_hint(&self) -> Option<String> {
         for key in ["author", "creator", "owner", "publisher"] {
-            if let Some(v) = self.metadata.get(key) {
+            if let Some(v) = self.metadata.get(key).and_then(|val| val.as_str()) {
                 let trimmed = v.trim();
                 if !trimmed.is_empty() {
                     return Some(trimmed.to_string());
@@ -104,16 +104,16 @@ impl SkillFrontmatter {
 
     /// Extracts declared version from `metadata.version` or top-level `version` field.
     pub fn version_hint(&self) -> Option<String> {
-        if let Some(v) = self.metadata.get("version") {
-            let trimmed = v.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
-        }
-        if let Some(v) = self.extra.get("version").and_then(|val| val.as_str()) {
-            let trimmed = v.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
+        for val in [self.metadata.get("version"), self.extra.get("version")].into_iter().flatten() {
+            if let Some(s) = val.as_str() {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            } else if let Some(n) = val.as_u64() {
+                return Some(n.to_string());
+            } else if let Some(n) = val.as_f64() {
+                return Some(n.to_string());
             }
         }
         None
@@ -263,5 +263,27 @@ mod tests {
         let p4 = parse_skill_md(unquoted_colon).unwrap();
         assert_eq!(p4.frontmatter.name, "coom");
         assert!(p4.frontmatter.description.contains("Full plugin name: coommunity"));
+    }
+
+    #[test]
+    fn frontmatter_nested_metadata_map_parses_cleanly() {
+        let nested = r#"---
+name: pr
+description: "Use when writing a PR body."
+metadata:
+  author: Matt Pocock
+  version: 2
+  credits:
+    skill: show-me
+    author: Dex Horthy
+    organisation: Humanlayer
+---
+# PR Body
+"#;
+        let parsed = parse_skill_md(nested).unwrap();
+        assert_eq!(parsed.frontmatter.name, "pr");
+        assert_eq!(parsed.frontmatter.creator_hint().as_deref(), Some("Matt Pocock"));
+        assert_eq!(parsed.frontmatter.version_hint().as_deref(), Some("2"));
+        assert!(parsed.frontmatter.metadata.contains_key("credits"));
     }
 }

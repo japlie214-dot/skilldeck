@@ -15,8 +15,9 @@ use skilldeck_sync::{
     build_tools_overview, build_uninstall_command, build_update_commands, check_tool_versions,
     enforce_quarantine_verdict_gate, ensure_native_cli_supported, ingest_into_quarantine,
     ingest_markdown_into_quarantine, purge_expired_quarantine, reject_quarantine_item,
-    resolve_marketplace_cli, run_cli_specs, run_stage1_scan, run_stage2_llm_review,
-    scan_independent_skills, scan_plugin_skills, sync_marketplaces_from_disk, update_tools,
+    resolve_default_marketplace_plugin, resolve_marketplace_cli, run_cli_specs, run_stage1_scan,
+    run_stage2_llm_review, scan_independent_skills, scan_plugin_skills,
+    sync_marketplaces_from_disk, update_tools,
 };
 
 #[derive(Parser)]
@@ -291,7 +292,8 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 Some(p) => ("project", Some(ensure_project(&db, &p, None)?.id)),
                 None => ("global", None),
             };
-            let independent = scan_independent_skills(&db, &registry, scope, project_id.as_deref())?;
+            let independent =
+                scan_independent_skills(&db, &registry, scope, project_id.as_deref())?;
             let plugins = scan_plugin_skills(&db, &layout)?;
             if json_mode {
                 emit_json(
@@ -344,7 +346,13 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 result.skills.retain(|s| s.enabled);
             }
             if json_mode {
-                emit_json(ExitCode::Ok, "plugins", &result, result.warnings.clone(), vec![]);
+                emit_json(
+                    ExitCode::Ok,
+                    "plugins",
+                    &result,
+                    result.warnings.clone(),
+                    vec![],
+                );
             } else {
                 println!(
                     "Discovered {} plugin skill(s) across {} bundle(s).",
@@ -466,8 +474,8 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
                 .map(|f| f.severity)
                 .max()
                 .unwrap_or(Severity::Clean);
-            let blocked = outcome.run.verdict == "REJECT"
-                || threshold.is_some_and(|t| worst_sev >= t);
+            let blocked =
+                outcome.run.verdict == "REJECT" || threshold.is_some_and(|t| worst_sev >= t);
             let code = if blocked {
                 ExitCode::BlockedByPolicy
             } else {
@@ -529,13 +537,18 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             if json_mode {
                 emit_json(ExitCode::Ok, "tools", &overview, vec![], vec![]);
             } else {
-                println!("Tools directory: {}", sanitize_terminal_text(&overview.tools_dir));
+                println!(
+                    "Tools directory: {}",
+                    sanitize_terminal_text(&overview.tools_dir)
+                );
                 for t in &overview.tools {
                     println!(
                         "  {:<14} {:<16} installed={:<12} latest={}",
                         sanitize_terminal_text(&t.record.tool_id),
                         sanitize_terminal_text(&t.record.status),
-                        sanitize_terminal_text(t.record.installed_version.as_deref().unwrap_or("-")),
+                        sanitize_terminal_text(
+                            t.record.installed_version.as_deref().unwrap_or("-")
+                        ),
                         sanitize_terminal_text(t.record.latest_version.as_deref().unwrap_or("-"))
                     );
                 }
@@ -546,7 +559,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode> {
             handle_quarantine(&db, &layout, &config, &registry, args, json_mode)
         }
         Commands::Project(args) => handle_project(&db, args, json_mode),
-        Commands::Marketplace(args) => handle_marketplace(&db, args, json_mode).await,
+        Commands::Marketplace(args) => handle_marketplace(&db, &layout, args, json_mode).await,
         Commands::Ui { .. } => unreachable!(),
     }
 }
@@ -611,7 +624,10 @@ fn handle_quarantine(
                         }
                     }
                     IngestOutcome::NeedsSelection { candidates, .. } => {
-                        println!("Multiple skills found ({}); pass --path or --allow-multi", candidates.len());
+                        println!(
+                            "Multiple skills found ({}); pass --path or --allow-multi",
+                            candidates.len()
+                        );
                     }
                 }
             }
@@ -622,7 +638,8 @@ fn handle_quarantine(
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| "SKILL.md".into());
-            let detail = ingest_markdown_into_quarantine(db, layout, config, registry, &name, &content)?;
+            let detail =
+                ingest_markdown_into_quarantine(db, layout, config, registry, &name, &content)?;
             if json_mode {
                 emit_json(ExitCode::Ok, "quarantine", &detail, vec![], vec![]);
             } else {
@@ -637,15 +654,31 @@ fn handle_quarantine(
         QuarantineSub::Delete { id } => {
             let deleted = reject_quarantine_item(db, layout, &id)?;
             if json_mode {
-                emit_json(ExitCode::Ok, "quarantine", serde_json::json!({ "deleted": deleted }), vec![], vec![]);
+                emit_json(
+                    ExitCode::Ok,
+                    "quarantine",
+                    serde_json::json!({ "deleted": deleted }),
+                    vec![],
+                    vec![],
+                );
             } else {
-                println!("Deleted quarantine '{}': {}", sanitize_terminal_text(&id), deleted);
+                println!(
+                    "Deleted quarantine '{}': {}",
+                    sanitize_terminal_text(&id),
+                    deleted
+                );
             }
         }
         QuarantineSub::Purge => {
             let purged = purge_expired_quarantine(db, layout)?;
             if json_mode {
-                emit_json(ExitCode::Ok, "quarantine", serde_json::json!({ "purged": purged }), vec![], vec![]);
+                emit_json(
+                    ExitCode::Ok,
+                    "quarantine",
+                    serde_json::json!({ "purged": purged }),
+                    vec![],
+                    vec![],
+                );
             } else {
                 println!("Purged {} expired quarantine item(s).", purged);
             }
@@ -768,6 +801,7 @@ fn finish_marketplace_op(resp: MarketplaceOpResponse, json_mode: bool) -> ExitCo
 
 async fn handle_marketplace(
     db: &VaultDb,
+    layout: &VaultLayout,
     args: MarketplaceArgs,
     json_mode: bool,
 ) -> Result<ExitCode> {
@@ -821,9 +855,16 @@ async fn handle_marketplace(
             for h in &harnesses {
                 ensure_native_cli_supported(h)?;
             }
+            let mut marketplace = marketplace.filter(|m| !m.trim().is_empty());
             if let Some(ref qid) = quarantine_id {
                 let verdict = cli_effective_quarantine_verdict(db, qid)?;
                 enforce_quarantine_verdict_gate(&verdict, confirm_caution)?;
+                // Auto-resolve `<plugin>@<marketplace>` from the quarantined `.claude-plugin/marketplace.json`.
+                if marketplace.is_none() && !qid.contains(['/', '\\']) && qid != ".." {
+                    marketplace = resolve_default_marketplace_plugin(
+                        &layout.resolve_quarantine_content_dir(qid),
+                    );
+                }
             }
             let mut specs = Vec::new();
             for h in &harnesses {

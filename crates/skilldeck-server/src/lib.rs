@@ -1065,8 +1065,8 @@ mod tests {
             .as_str()
             .expect("source_hint string");
         assert!(
-            source_hint.ends_with("staged"),
-            "expected markdown quarantine source_hint to point to staged dir, got: {}",
+            source_hint.ends_with("src") || source_hint.ends_with("staged"),
+            "expected markdown quarantine source_hint to point to src/staged dir, got: {}",
             source_hint
         );
         assert!(!comp_json["data"]["compatible_harnesses"].as_array().unwrap().is_empty());

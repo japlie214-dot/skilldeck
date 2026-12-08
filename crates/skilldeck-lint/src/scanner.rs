@@ -130,7 +130,10 @@ pub fn scan_skill_dir(
         // Adversarial Unicode + ESC/C1 pass (zero regex cost)
         scan_adversarial_chars(&rel_posix, &norm_text, &mut findings);
 
-        let is_skill_md = rel_posix.eq_ignore_ascii_case("SKILL.md");
+        let is_skill_md = rel_posix
+            .rsplit('/')
+            .next()
+            .is_some_and(|f| f.eq_ignore_ascii_case("SKILL.md"));
         if is_skill_md
             && let Ok(parsed) = parse_skill_md(&norm_text)
             && let Some(at) = &parsed.frontmatter.allowed_tools
@@ -377,7 +380,19 @@ fn collect_text_candidates(
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        if name == ".git" || name == ".DS_Store" || name == "Thumbs.db" {
+        if matches!(
+            name.as_str(),
+            ".git"
+                | ".DS_Store"
+                | "Thumbs.db"
+                | "node_modules"
+                | "target"
+                | ".venv"
+                | "venv"
+                | "dist"
+                | ".next"
+                | "__pycache__"
+        ) {
             continue;
         }
         let path = entry.path();

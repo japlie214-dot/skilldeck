@@ -153,6 +153,21 @@ export interface QuarantineDetail {
   update_diff: DirectoryDiff | null;
   token_delta: number | null;
   new_findings: SecurityFinding[];
+  repo_inventory?: RepoInventory | null;
+}
+
+export interface RepoInventory {
+  detected_kind: 'plugin' | 'multi_skill_repo' | 'single_skill' | 'mcp_or_code_repo' | 'markdown_file' | string;
+  manifests_found: string[];
+  skills_found: string[];
+  compatible_harnesses: string[];
+  manual_setup_hints: string[];
+  marketplace_name?: string | null;
+  marketplace_plugins?: string[];
+  hook_files?: string[];
+  mcp_files?: string[];
+  script_files?: string[];
+  lockfiles?: string[];
 }
 
 export interface DiscoveredSkillCandidate {
@@ -398,6 +413,23 @@ export interface NormalizedFinding {
   start_line: number;
   message: string;
   fingerprint: string;
+  attack_surface?: AttackSurface;
+}
+
+export type AttackSurface = 'config_hooks' | 'skills' | 'code' | 'deps_secrets' | string;
+
+export interface FindingAnnotation {
+  fingerprint: string;
+  disposition: 'confirmed' | 'likely_false_positive' | 'needs_human_review' | string;
+  evidence: string;
+}
+
+export interface FieldNewRisk {
+  severity: string;
+  file_path: string;
+  line: number;
+  title: string;
+  evidence: string;
 }
 
 export interface EngineRunStatus {
@@ -420,6 +452,8 @@ export interface LlmVerdictReport {
   isolation_badge: string;
   cli_sanitized: boolean;
   warnings: string[];
+  finding_annotations?: FindingAnnotation[];
+  new_risks?: FieldNewRisk[];
 }
 
 export interface FullSecurityScanResponse {
@@ -469,6 +503,7 @@ export interface QuarantineCompatibleResponse {
   verdict: SecurityVerdict;
   source_hint: string;
   compatible_harnesses: CompatibleHarnessOption[];
+  default_plugin?: string | null;
 }
 
 export interface CliExecutionResult {

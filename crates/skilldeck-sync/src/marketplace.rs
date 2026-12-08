@@ -9,6 +9,7 @@ use skilldeck_core::{
     MarketplaceRecord, Result, SkillError, VaultDb, now_rfc3339, user_home_dir,
 };
 
+use crate::ingest::classify_repo;
 use crate::llm_review::resolve_cli_binary;
 
 const CLI_TIMEOUT_SECS: u64 = 120;
@@ -297,6 +298,26 @@ fn format_display_command(program: &Path, args: &[String]) -> String {
     }
 }
 
+fn is_repo_or_url_target(target: &str) -> bool {
+    target.contains("://")
+        || (target.starts_with("git@") && target.contains(':'))
+        || Path::new(target).is_dir()
+        || (target.split('/').count() == 2 && !target.contains('@'))
+}
+
+/// Resolves `<plugin>@<marketplace>` (or `<plugin>`) from `.claude-plugin/marketplace.json` / `plugin.json`.
+pub fn resolve_default_marketplace_plugin(src_dir: &Path) -> Option<String> {
+    let inv = classify_repo(src_dir, false);
+    let plugin = inv.marketplace_plugins.first()?.clone();
+    if let Some(mp) = inv.marketplace_name
+        && !mp.is_empty()
+    {
+        Some(format!("{}@{}", plugin, mp))
+    } else {
+        Some(plugin)
+    }
+}
+
 /// Builds the exact §7.1 native CLI install command(s) for a harness without `shell=True`.
 pub fn build_install_commands(
     harness_id: &str,
@@ -314,10 +335,11 @@ pub fn build_install_commands(
     };
 
     let mut specs = Vec::new();
+    let is_repo_target = is_repo_or_url_target(&target);
     match harness_id {
         "claude-code" => {
             if let Some(mp) = &mp_opt {
-                if !target.contains("://") && !Path::new(&target).is_dir() {
+                if !is_repo_target {
                     let install_args = vec![
                         "plugin".into(),
                         "install".into(),
@@ -337,7 +359,28 @@ pub fn build_install_commands(
                     });
                     return Ok(specs);
                 }
-                // Both URL/dir source AND marketplace/plugin name provided: add marketplace, then install `<mp>`
+                if !mp.contains('@') {
+                    // Single-step `claude plugin install <plugin> --marketplace <url>` adds catalog & installs plugin
+                    let install_args = vec![
+                        "plugin".into(),
+                        "install".into(),
+                        mp.clone(),
+                        "--marketplace".into(),
+                        target,
+                        "--scope".into(),
+                        scope_val,
+                        "--json".into(),
+                    ];
+                    specs.push(NativeCliCommandSpec {
+                        harness_id: harness_id.into(),
+                        action: "install".into(),
+                        display_command: format_display_command(&program, &install_args),
+                        program,
+                        args: install_args,
+                    });
+                    return Ok(specs);
+                }
+                // `plugin@marketplace` + URL/dir source: add marketplace catalog, then install `<plugin>@<marketplace>`
                 let add_args = vec![
                     "plugin".into(),
                     "marketplace".into(),
@@ -369,7 +412,7 @@ pub fn build_install_commands(
                 });
                 return Ok(specs);
             }
-            if target.contains("://") || Path::new(&target).is_dir() {
+            if is_repo_target {
                 let add_args = vec![
                     "plugin".into(),
                     "marketplace".into(),
@@ -403,19 +446,46 @@ pub fn build_install_commands(
             }
         }
         "codex" => {
-            let mut args = vec!["plugin".into(), "add".into(), target];
-            if let Some(mp) = mp_opt {
-                args.push("--marketplace".into());
-                args.push(mp);
+            if is_repo_target {
+                let add_mp_args = vec![
+                    "plugin".into(),
+                    "marketplace".into(),
+                    "add".into(),
+                    target,
+                    "--json".into(),
+                ];
+                specs.push(NativeCliCommandSpec {
+                    harness_id: harness_id.into(),
+                    action: "marketplace_add".into(),
+                    display_command: format_display_command(&program, &add_mp_args),
+                    program: program.clone(),
+                    args: add_mp_args,
+                });
+                if let Some(mp) = mp_opt {
+                    let add_plugin_args = vec!["plugin".into(), "add".into(), mp, "--json".into()];
+                    specs.push(NativeCliCommandSpec {
+                        harness_id: harness_id.into(),
+                        action: "install".into(),
+                        display_command: format_display_command(&program, &add_plugin_args),
+                        program,
+                        args: add_plugin_args,
+                    });
+                }
+            } else {
+                let mut args = vec!["plugin".into(), "add".into(), target];
+                if let Some(mp) = mp_opt {
+                    args.push("--marketplace".into());
+                    args.push(mp);
+                }
+                args.push("--json".into());
+                specs.push(NativeCliCommandSpec {
+                    harness_id: harness_id.into(),
+                    action: "install".into(),
+                    display_command: format_display_command(&program, &args),
+                    program,
+                    args,
+                });
             }
-            args.push("--json".into());
-            specs.push(NativeCliCommandSpec {
-                harness_id: harness_id.into(),
-                action: "install".into(),
-                display_command: format_display_command(&program, &args),
-                program,
-                args,
-            });
         }
         "antigravity-cli" => {
             let args = vec!["plugin".into(), "install".into(), target];
@@ -603,15 +673,28 @@ pub fn build_uninstall_command(
     })
 }
 
-/// Inspects staged Quarantine manifests and returns compatible harnesses + preview commands.
+/// Inspects Quarantine `src/` (or legacy `staged/`) manifests and returns compatible harnesses + preview commands.
 pub fn detect_compatible_harnesses(staged_dir: &Path, source_or_slug: &str) -> Vec<CompatibleHarnessOption> {
-    let has_claude = staged_dir.join(".claude-plugin/plugin.json").is_file()
-        || staged_dir.join(".claude-plugin/marketplace.json").is_file();
-    let has_codex = staged_dir.join(".codex-plugin/plugin.json").is_file();
+    let inv = classify_repo(staged_dir, false);
+    let default_plugin = resolve_default_marketplace_plugin(staged_dir);
+
+    let has_claude_plugin = staged_dir.join(".claude-plugin/plugin.json").is_file();
+    let has_claude_marketplace = staged_dir.join(".claude-plugin/marketplace.json").is_file();
+    let has_codex = staged_dir.join(".codex-plugin/plugin.json").is_file()
+        || staged_dir.join(".codex-plugin/marketplace.json").is_file();
     let has_root_plugin = staged_dir.join("plugin.json").is_file();
+    let has_antigravity = staged_dir.join(".antigravity-plugin/plugin.json").is_file()
+        || staged_dir.join(".gemini-plugin/plugin.json").is_file();
     let has_gemini = staged_dir.join("gemini-extension.json").is_file();
     let has_copilot = staged_dir.join(".github/plugin/plugin.json").is_file();
-    let has_skills = staged_dir.join("skills").is_dir() || staged_dir.join("SKILL.md").is_file();
+    let has_any_plugin = has_claude_plugin
+        || has_claude_marketplace
+        || has_codex
+        || has_root_plugin
+        || has_antigravity
+        || has_gemini
+        || has_copilot;
+    let has_skills = !inv.skills_found.is_empty();
 
     let caps = list_harness_capabilities();
     let mut out = Vec::new();
@@ -621,29 +704,35 @@ pub fn detect_compatible_harnesses(staged_dir: &Path, source_or_slug: &str) -> V
         }
         let (compatible, reason) = match cap.harness_id.as_str() {
             "claude-code" => (
-                has_claude || has_skills,
-                if has_claude {
-                    ".claude-plugin manifest detected"
+                has_claude_plugin || has_claude_marketplace || has_skills,
+                if has_claude_marketplace {
+                    ".claude-plugin/marketplace.json catalog detected"
+                } else if has_claude_plugin {
+                    ".claude-plugin/plugin.json detected"
                 } else {
                     "skill directory compatible"
                 },
             ),
             "codex" => (
-                has_codex || has_skills,
+                has_codex || has_claude_marketplace || has_skills,
                 if has_codex {
                     ".codex-plugin manifest detected"
+                } else if has_claude_marketplace {
+                    ".claude-plugin/marketplace.json compatible with Codex CLI"
                 } else {
                     "universal skill layout"
                 },
             ),
             "antigravity-cli" => (
-                has_root_plugin || has_claude || has_skills,
-                if has_root_plugin {
-                    "root plugin.json detected"
-                } else if has_claude {
-                    "Claude bundle importable via agy plugin install"
-                } else {
+                has_root_plugin || has_antigravity || has_claude_plugin || (!has_any_plugin && has_skills),
+                if has_root_plugin || has_antigravity {
+                    "plugin.json / .antigravity-plugin manifest detected"
+                } else if has_claude_plugin {
+                    "Claude plugin.json bundle importable via agy plugin install"
+                } else if !has_any_plugin && has_skills {
                     "skill bundle directory"
+                } else {
+                    "no plugin.json / .antigravity-plugin manifest"
                 },
             ),
             "gemini-cli" => (
@@ -655,7 +744,7 @@ pub fn detect_compatible_harnesses(staged_dir: &Path, source_or_slug: &str) -> V
                 },
             ),
             "github-copilot" => (
-                has_copilot || has_claude || has_skills,
+                has_copilot || has_claude_plugin || has_skills,
                 if has_copilot {
                     ".github/plugin manifest detected"
                 } else {
@@ -670,9 +759,17 @@ pub fn detect_compatible_harnesses(staged_dir: &Path, source_or_slug: &str) -> V
             .as_ref()
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(cap.harness_id.as_str()));
-        let preview = build_install_commands(&cap.harness_id, preview_prog, source_or_slug, None, None)
+        let preview_mp = if matches!(cap.harness_id.as_str(), "claude-code" | "codex") {
+            default_plugin.as_deref()
+        } else {
+            None
+        };
+        let preview = build_install_commands(&cap.harness_id, preview_prog, source_or_slug, preview_mp, None)
             .ok()
-            .and_then(|v| v.last().map(|s| s.display_command.clone()))
+            .and_then(|v| {
+                let cmds: Vec<String> = v.into_iter().map(|s| s.display_command).collect();
+                (!cmds.is_empty()).then(|| cmds.join(" && "))
+            })
             .unwrap_or_default();
 
         out.push(CompatibleHarnessOption {
@@ -826,17 +923,22 @@ mod tests {
             ]
         );
 
-        let codex = build_install_commands(
+        let codex_url = build_install_commands(
             "codex",
             PathBuf::from("codex"),
-            "sec-tools@official",
-            None,
+            "https://github.com/mattpocock/skills",
+            Some("mattpocock-skills@mattpocock"),
             None,
         )
         .unwrap();
+        assert_eq!(codex_url.len(), 2);
         assert_eq!(
-            codex[0].args,
-            vec!["plugin", "add", "sec-tools@official", "--json"]
+            codex_url[0].args,
+            vec!["plugin", "marketplace", "add", "https://github.com/mattpocock/skills", "--json"]
+        );
+        assert_eq!(
+            codex_url[1].args,
+            vec!["plugin", "add", "mattpocock-skills@mattpocock", "--json"]
         );
 
         let agy = build_install_commands(
@@ -918,12 +1020,26 @@ mod tests {
     fn compatible_harness_detection_reads_plugin_manifests() {
         let tmp = tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join(".claude-plugin")).unwrap();
-        std::fs::write(tmp.path().join(".claude-plugin/plugin.json"), "{}").unwrap();
+        std::fs::write(tmp.path().join(".claude-plugin/plugin.json"), r#"{"name":"plug"}"#).unwrap();
         std::fs::write(tmp.path().join("gemini-extension.json"), "{}").unwrap();
 
         let opts = detect_compatible_harnesses(tmp.path(), "https://github.com/acme/plug");
         assert!(opts.iter().any(|o| o.harness_id == "claude-code" && o.compatible));
         assert!(opts.iter().any(|o| o.harness_id == "gemini-cli" && o.compatible));
+        assert!(opts.iter().any(|o| o.harness_id == "antigravity-cli" && o.compatible));
+
+        // Marketplace-only bundle without plugin.json (like agent-browser) must be compatible with claude-code & codex, not agy
+        let tmp_mp = tempdir().unwrap();
+        std::fs::create_dir_all(tmp_mp.path().join(".claude-plugin")).unwrap();
+        std::fs::write(
+            tmp_mp.path().join(".claude-plugin/marketplace.json"),
+            r#"{"name":"agent-browser","plugins":[{"name":"agent-browser","source":"./"}]}"#,
+        )
+        .unwrap();
+        let opts_mp = detect_compatible_harnesses(tmp_mp.path(), "https://github.com/vercel-labs/agent-browser");
+        assert!(opts_mp.iter().any(|o| o.harness_id == "claude-code" && o.compatible && o.preview_command.contains("agent-browser@agent-browser")));
+        assert!(opts_mp.iter().any(|o| o.harness_id == "codex" && o.compatible && o.preview_command.contains("agent-browser@agent-browser")));
+        assert!(opts_mp.iter().any(|o| o.harness_id == "antigravity-cli" && !o.compatible));
     }
 
     #[test]

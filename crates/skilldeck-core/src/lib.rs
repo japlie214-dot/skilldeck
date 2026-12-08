@@ -19,6 +19,7 @@ pub use frontmatter::{
     AllowedTools, ParsedSkillMd, SkillFrontmatter, estimate_tokens, parse_skill_md,
     serialize_skill_md, split_respecting_parens,
 };
+pub use serde_yaml_ng::Value as YamlValue;
 pub use paths::{
     VaultLayout, expand_tilde, normalize_path_key, normalize_path_str, to_extended_length_path,
     user_home_dir, validate_single_segment_id, validate_skill_rel_path,

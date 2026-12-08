@@ -18,11 +18,82 @@ pub struct NormalizedFinding {
     pub engine_display: String,
     pub rule_id: String,
     pub category: String,
+    #[serde(default = "default_attack_surface")]
+    pub attack_surface: String,
     pub severity: Severity,
     pub file_path: String,
     pub start_line: usize,
     pub message: String,
     pub fingerprint: String,
+}
+
+fn default_attack_surface() -> String {
+    "code".into()
+}
+
+/// Assigns each normalized finding to one of the four v0.6.1 UI attack-surface buckets:
+/// `config_hooks` | `skills` | `code` | `deps_secrets`.
+pub fn classify_attack_surface(file_path: &str, category: &str) -> &'static str {
+    let lower = file_path.replace('\\', "/").to_ascii_lowercase();
+    let file_name = lower.rsplit('/').next().unwrap_or(&lower);
+    let is_config_or_hook = lower.starts_with(".claude-plugin/")
+        || lower.starts_with(".codex-plugin/")
+        || lower.starts_with(".cursor-plugin/")
+        || lower.starts_with(".github/plugin/")
+        || lower.starts_with("hooks/")
+        || lower.contains("/hooks/")
+        || matches!(
+            file_name,
+            "plugin.json"
+                | "marketplace.json"
+                | "gemini-extension.json"
+                | "hooks.json"
+                | ".mcp.json"
+                | "mcp.json"
+                | "mcp-tools.json"
+        );
+
+    if category == "vulnerability"
+        || category == "secret"
+        || category == "secret_leak"
+        || matches!(
+            file_name,
+            "package-lock.json"
+                | "pnpm-lock.yaml"
+                | "yarn.lock"
+                | "uv.lock"
+                | "requirements.txt"
+                | "cargo.lock"
+                | "poetry.lock"
+                | ".env"
+                | ".env.local"
+                | ".env.example"
+        )
+        || lower.ends_with(".lock")
+        || lower.starts_with("dockerfile")
+        || lower.contains("/dockerfile")
+    {
+        return "deps_secrets";
+    }
+
+    if is_config_or_hook {
+        return "config_hooks";
+    }
+
+    if category == "misconfig" || category == "misconfiguration" {
+        return "deps_secrets";
+    }
+
+    if file_name == "skill.md"
+        || lower.starts_with("skills/")
+        || lower.starts_with("skill-data/")
+        || lower.contains("/references/")
+        || lower.ends_with(".md")
+    {
+        return "skills";
+    }
+
+    "code"
 }
 
 #[derive(Debug, Deserialize)]
@@ -398,12 +469,14 @@ pub fn parse_sarif_json(
                 .cloned()
                 .unwrap_or_else(|| stable_finding_fingerprint(&rule_id, &file_path, start_line));
 
+            let attack_surface = classify_attack_surface(&file_path, &category).to_string();
             out.push(NormalizedFinding {
                 id: format!("sarif:{}", &fingerprint[..fingerprint.len().min(16)]),
                 engines: vec![engine.clone()],
                 engine_display: engine.clone(),
                 rule_id,
                 category,
+                attack_surface,
                 severity,
                 file_path,
                 start_line,
@@ -460,14 +533,17 @@ pub fn normalize_builtin_findings(findings: &[SecurityFinding]) -> Vec<Normalize
                 f.scope.to_ascii_lowercase(),
                 f.message.to_ascii_lowercase()
             ));
+            let norm_path = normalize_sarif_path(&f.rel_path, None);
+            let attack_surface = classify_attack_surface(&norm_path, &category).to_string();
             NormalizedFinding {
                 id: format!("builtin:{}", &f.fingerprint[..f.fingerprint.len().min(16)]),
                 engines: vec!["Built-in".into()],
                 engine_display: "Built-in".into(),
                 rule_id: f.rule_id.clone(),
                 category,
+                attack_surface,
                 severity: f.severity,
-                file_path: normalize_sarif_path(&f.rel_path, None),
+                file_path: norm_path,
                 start_line: f.line.max(1),
                 message: f.message.clone(),
                 fingerprint: f.fingerprint.clone(),
@@ -617,6 +693,13 @@ mod tests {
         assert_eq!(trivy_hit.engine_display, "Trivy");
         assert_eq!(trivy_hit.severity, Severity::High);
         assert_eq!(trivy_hit.category, "vulnerability");
+        assert_eq!(trivy_hit.attack_surface, "deps_secrets");
+        assert_eq!(exec_hit.attack_surface, "config_hooks");
+        assert_eq!(classify_attack_surface("skills/pr/SKILL.md", "prompt_injection"), "skills");
+        assert_eq!(classify_attack_surface("scripts/helper.py", "execution"), "code");
+        assert_eq!(classify_attack_surface("scripts/deploy.py", "secret"), "deps_secrets");
+        assert_eq!(classify_attack_surface("docker-compose.yml", "misconfig"), "deps_secrets");
+        assert_eq!(classify_attack_surface("hooks/hooks.json", "misconfig"), "config_hooks");
     }
 
     #[test]
