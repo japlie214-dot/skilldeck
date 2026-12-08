@@ -334,7 +334,11 @@ pub fn scan_plugin_skills_with_roots(
             .then_with(|| a.plugin_name.cmp(&b.plugin_name))
             .then_with(|| a.skill_slug.cmp(&b.skill_slug))
     });
-    bundles.sort_by(|a, b| a.runtime.cmp(&b.runtime).then_with(|| a.plugin_name.cmp(&b.plugin_name)));
+    bundles.sort_by(|a, b| {
+        a.runtime
+            .cmp(&b.runtime)
+            .then_with(|| a.plugin_name.cmp(&b.plugin_name))
+    });
 
     let now = now_rfc3339();
     let db_plugins: Vec<PluginRecord> = bundles
@@ -778,7 +782,11 @@ fn collect_skills_from_plugin_root(
         let parsed = match parse_skill_md(&raw_md) {
             Ok(p) => p,
             Err(e) => {
-                warnings.push(format!("invalid frontmatter in {}: {}", skill_md.display(), e));
+                warnings.push(format!(
+                    "invalid frontmatter in {}: {}",
+                    skill_md.display(),
+                    e
+                ));
                 continue;
             }
         };
@@ -893,7 +901,11 @@ impl ManifestAuthorField {
                 let t = s.trim();
                 (!t.is_empty()).then(|| t.to_string())
             }
-            Self::Obj { name } => name.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+            Self::Obj { name } => name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
         }
     }
 }
@@ -1064,7 +1076,8 @@ fn derive_plugin_creator(plugin_id: &str) -> String {
     }
     if let Some((_, owner)) = plugin_id.split_once('@') {
         let trimmed = owner.trim();
-        if trimmed.eq_ignore_ascii_case("My Uploads") || trimmed.eq_ignore_ascii_case("my-uploads") {
+        if trimmed.eq_ignore_ascii_case("My Uploads") || trimmed.eq_ignore_ascii_case("my-uploads")
+        {
             return "You".into();
         }
         if trimmed.eq_ignore_ascii_case("knowledge-work-plugins") {
@@ -1086,7 +1099,13 @@ fn find_files_named(root: &Path, target_name: &str, max_depth: usize) -> Vec<Pat
     out
 }
 
-fn walk_named(dir: &Path, target_name: &str, max_depth: usize, depth: usize, out: &mut Vec<PathBuf>) {
+fn walk_named(
+    dir: &Path,
+    target_name: &str,
+    max_depth: usize,
+    depth: usize,
+    out: &mut Vec<PathBuf>,
+) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -1267,8 +1286,10 @@ mod tests {
 
         // 7. GitHub Copilot CLI installed-plugins/<marketplace>/<plugin> fixture
         let copilot_plugins = tmp.path().join("DotCopilotPlugins");
-        std::fs::create_dir_all(copilot_plugins.join("github-official/pr-review/.github/plugin")).unwrap();
-        std::fs::create_dir_all(copilot_plugins.join("github-official/pr-review/skills/review-pr")).unwrap();
+        std::fs::create_dir_all(copilot_plugins.join("github-official/pr-review/.github/plugin"))
+            .unwrap();
+        std::fs::create_dir_all(copilot_plugins.join("github-official/pr-review/skills/review-pr"))
+            .unwrap();
         std::fs::write(
             copilot_plugins.join("github-official/pr-review/.github/plugin/plugin.json"),
             r#"{"name": "pr-review", "version": "1.5.0", "author": "GitHub"}"#,
@@ -1297,31 +1318,55 @@ mod tests {
         assert_eq!(result.enabled_skill_count, 7); // unslop disabled
         assert_eq!(db.list_plugins().unwrap().len(), 8);
 
-        let gcp = result.skills.iter().find(|s| s.skill_slug == "gcp-deploy").unwrap();
+        let gcp = result
+            .skills
+            .iter()
+            .find(|s| s.skill_slug == "gcp-deploy")
+            .unwrap();
         assert_eq!(gcp.runtime, "gemini-cli");
         assert_eq!(gcp.creator, "Google Gemini");
 
-        let pr_rev = result.skills.iter().find(|s| s.skill_slug == "review-pr").unwrap();
+        let pr_rev = result
+            .skills
+            .iter()
+            .find(|s| s.skill_slug == "review-pr")
+            .unwrap();
         assert_eq!(pr_rev.runtime, "github-copilot");
         assert_eq!(pr_rev.marketplace.as_deref(), Some("github-official"));
 
-        let audit = result.skills.iter().find(|s| s.skill_slug == "audit").unwrap();
+        let audit = result
+            .skills
+            .iter()
+            .find(|s| s.skill_slug == "audit")
+            .unwrap();
         assert_eq!(audit.runtime, "codex");
         assert_eq!(audit.creator, "OpenAI Sec");
         assert_eq!(audit.license.as_deref(), Some("Apache-2.0"));
 
-        let sec_bundle = result.bundles.iter().find(|b| b.plugin_name == "sec-tools").unwrap();
+        let sec_bundle = result
+            .bundles
+            .iter()
+            .find(|b| b.plugin_name == "sec-tools")
+            .unwrap();
         assert_eq!(sec_bundle.component_counts.skills, 1);
         assert_eq!(sec_bundle.component_counts.mcp_servers, 1);
         assert_eq!(sec_bundle.component_counts.hooks, 1);
 
-        let unslop = result.skills.iter().find(|s| s.skill_slug == "unslop").unwrap();
+        let unslop = result
+            .skills
+            .iter()
+            .find(|s| s.skill_slug == "unslop")
+            .unwrap();
         assert_eq!(unslop.runtime, "claude-code");
         assert!(!unslop.enabled);
         assert_eq!(unslop.plugin_version.as_deref(), Some("1.0.0"));
         assert_eq!(unslop.creator, "heydamir");
 
-        let kanban = result.skills.iter().find(|s| s.skill_slug == "kanban").unwrap();
+        let kanban = result
+            .skills
+            .iter()
+            .find(|s| s.skill_slug == "kanban")
+            .unwrap();
         assert_eq!(kanban.runtime, "antigravity");
         assert!(kanban.enabled);
 

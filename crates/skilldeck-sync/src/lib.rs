@@ -53,6 +53,5 @@ pub use tools::{
     TOOL_IDS, ToolRuntimeInfo, ToolsOverview, build_tools_overview, check_tool_versions,
     compute_sha256_hex, is_check_timestamp_stale, is_wdac_policy_block, opengrep_binary_path,
     opengrep_hooks_rules_path, opengrep_rules_dir, parse_checksum_for_asset,
-    skillspector_binary_path, trivy_binary_path, update_tools, uv_binary_path,
-    verify_sha256_bytes,
+    skillspector_binary_path, trivy_binary_path, update_tools, uv_binary_path, verify_sha256_bytes,
 };

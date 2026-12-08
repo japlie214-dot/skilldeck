@@ -112,7 +112,11 @@ pub fn scan_independent_skills(
         }
     }
 
-    skills.sort_by(|a, b| a.slug.cmp(&b.slug).then_with(|| a.target_id.cmp(&b.target_id)));
+    skills.sort_by(|a, b| {
+        a.slug
+            .cmp(&b.slug)
+            .then_with(|| a.target_id.cmp(&b.target_id))
+    });
 
     Ok(IndependentDiscoveryResult {
         skills,
@@ -212,7 +216,8 @@ pub fn file_modified_iso(path: &Path) -> Option<String> {
     let meta = std::fs::metadata(path).ok()?;
     let modified = meta.modified().ok()?;
     let dt: time::OffsetDateTime = modified.into();
-    dt.format(&time::format_description::well_known::Rfc3339).ok()
+    dt.format(&time::format_description::well_known::Rfc3339)
+        .ok()
 }
 
 #[cfg(test)]

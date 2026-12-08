@@ -37,7 +37,10 @@ pub fn collect_regular_files_sorted(skill_root: &Path) -> Result<Vec<(String, Pa
     let ext_root = to_extended_length_path(skill_root);
     let canonical_root = std::fs::canonicalize(&ext_root).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
-            SkillError::NotFound(format!("skill directory '{}' not found", skill_root.display()))
+            SkillError::NotFound(format!(
+                "skill directory '{}' not found",
+                skill_root.display()
+            ))
         } else {
             SkillError::Io(e)
         }
@@ -66,7 +69,8 @@ fn walk_dir(
     visited_dirs: &mut HashSet<PathBuf>,
     out: &mut Vec<(String, PathBuf)>,
 ) -> Result<()> {
-    let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut entries: Vec<_> =
+        std::fs::read_dir(dir)?.collect::<std::result::Result<Vec<_>, _>>()?;
     entries.sort_by_key(|e| e.file_name());
 
     for entry in entries {
@@ -155,7 +159,11 @@ mod tests {
     #[test]
     fn deterministic_hash_ignores_os_junk() {
         let dir = tempdir().unwrap();
-        std::fs::write(dir.path().join("SKILL.md"), "---\nname: a\ndescription: b\n---\n").unwrap();
+        std::fs::write(
+            dir.path().join("SKILL.md"),
+            "---\nname: a\ndescription: b\n---\n",
+        )
+        .unwrap();
         std::fs::create_dir_all(dir.path().join("scripts")).unwrap();
         std::fs::write(dir.path().join("scripts/run.sh"), "echo hi\n").unwrap();
         let h1 = compute_skill_hash(dir.path()).unwrap();
@@ -173,7 +181,11 @@ mod tests {
         let outside_dir = dir.path().join("outside");
         std::fs::create_dir_all(&skill_dir).unwrap();
         std::fs::create_dir_all(&outside_dir).unwrap();
-        std::fs::write(skill_dir.join("SKILL.md"), "---\nname: my-skill\ndescription: x\n---\n").unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: my-skill\ndescription: x\n---\n",
+        )
+        .unwrap();
         std::fs::write(outside_dir.join("secret.txt"), "top-secret").unwrap();
 
         let escape_link = skill_dir.join("escape");

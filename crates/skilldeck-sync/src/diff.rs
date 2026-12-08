@@ -40,12 +40,16 @@ pub fn diff_skill_dirs(
     right_label: &str,
 ) -> Result<DirectoryDiff> {
     let left_map: BTreeMap<String, PathBuf> = if left_dir.exists() {
-        collect_regular_files_sorted(left_dir)?.into_iter().collect()
+        collect_regular_files_sorted(left_dir)?
+            .into_iter()
+            .collect()
     } else {
         BTreeMap::new()
     };
     let right_map: BTreeMap<String, PathBuf> = if right_dir.exists() {
-        collect_regular_files_sorted(right_dir)?.into_iter().collect()
+        collect_regular_files_sorted(right_dir)?
+            .into_iter()
+            .collect()
     } else {
         BTreeMap::new()
     };
@@ -93,7 +97,12 @@ pub fn diff_skill_dirs(
             .and_then(|b| std::str::from_utf8(b).ok())
             .map(|s| s.replace("\r\n", "\n"));
 
-        match (left_bytes.is_some(), right_bytes.is_some(), left_text, right_text) {
+        match (
+            left_bytes.is_some(),
+            right_bytes.is_some(),
+            left_text,
+            right_text,
+        ) {
             (true, _, None, _) | (_, true, _, None) => {
                 files.push(FileDiff {
                     rel_path,

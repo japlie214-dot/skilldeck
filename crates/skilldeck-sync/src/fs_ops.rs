@@ -139,7 +139,10 @@ pub(crate) fn materialize_copy_inner(
     fail_step2_for_test: bool,
 ) -> Result<()> {
     let target_root = dest.parent().ok_or_else(|| {
-        SkillError::InvalidArgs(format!("destination '{}' has no parent directory", dest.display()))
+        SkillError::InvalidArgs(format!(
+            "destination '{}' has no parent directory",
+            dest.display()
+        ))
     })?;
     std::fs::create_dir_all(to_extended_length_path(target_root))?;
     sweep_stale_staging_dirs(target_root);
@@ -215,11 +218,7 @@ pub fn remove_materialized_path(dest: &Path) -> Result<()> {
 }
 
 /// Opt-in symlink placement (macOS/Linux default; blocked on Windows unless `force_windows_symlink`).
-pub fn materialize_symlink(
-    src: &Path,
-    dest: &Path,
-    force_windows_symlink: bool,
-) -> Result<()> {
+pub fn materialize_symlink(src: &Path, dest: &Path, force_windows_symlink: bool) -> Result<()> {
     #[cfg(windows)]
     if !force_windows_symlink {
         return Err(SkillError::BlockedByPolicy(
@@ -229,7 +228,10 @@ pub fn materialize_symlink(
     let _ = force_windows_symlink;
 
     let target_root = dest.parent().ok_or_else(|| {
-        SkillError::InvalidArgs(format!("destination '{}' has no parent directory", dest.display()))
+        SkillError::InvalidArgs(format!(
+            "destination '{}' has no parent directory",
+            dest.display()
+        ))
     })?;
     std::fs::create_dir_all(target_root)?;
 
@@ -237,7 +239,9 @@ pub fn materialize_symlink(
     let root_canon = std::fs::canonicalize(target_root)?;
     let src_norm = normalize_path_key(&src_canon);
     let root_norm = normalize_path_key(&root_canon);
-    if src_norm == root_norm || src_norm.starts_with(&format!("{}/", root_norm)) && root_norm == src_norm {
+    if src_norm == root_norm
+        || src_norm.starts_with(&format!("{}/", root_norm)) && root_norm == src_norm
+    {
         return Err(SkillError::UnsupportedSymlink(
             "target root cannot alias canonical vault directory".into(),
         ));
@@ -277,8 +281,16 @@ mod tests {
         let dest = dir.path().join("target/demo");
         std::fs::create_dir_all(&src).unwrap();
         std::fs::create_dir_all(&dest).unwrap();
-        std::fs::write(src.join("SKILL.md"), "---\nname: demo\ndescription: new\n---\nnew").unwrap();
-        std::fs::write(dest.join("SKILL.md"), "---\nname: demo\ndescription: old\n---\nold").unwrap();
+        std::fs::write(
+            src.join("SKILL.md"),
+            "---\nname: demo\ndescription: new\n---\nnew",
+        )
+        .unwrap();
+        std::fs::write(
+            dest.join("SKILL.md"),
+            "---\nname: demo\ndescription: old\n---\nold",
+        )
+        .unwrap();
 
         let expected = compute_skill_hash(&src).unwrap();
         let err = materialize_copy_inner(&src, &dest, &expected, true).unwrap_err();

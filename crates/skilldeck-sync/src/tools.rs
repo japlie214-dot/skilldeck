@@ -11,9 +11,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use zip::ZipArchive;
 
-use skilldeck_core::{
-    Result, SkillError, ToolVersionRecord, VaultDb, VaultLayout, now_rfc3339,
-};
+use skilldeck_core::{Result, SkillError, ToolVersionRecord, VaultDb, VaultLayout, now_rfc3339};
 use skilldeck_lint::HOOKS_RULES_YAML;
 
 pub const TOOL_IDS: &[&str] = &["uv", "skillspector", "trivy", "opengrep"];
@@ -231,10 +229,7 @@ fn probe_binary_version(path: &Path, args: &[&str]) -> (Option<String>, Option<S
                         ),
                     );
                 }
-                return (
-                    None,
-                    Some(format!("Probe failed: {}", combined.trim())),
-                );
+                return (None, Some(format!("Probe failed: {}", combined.trim())));
             }
             let ver = extract_version_token(&combined);
             (ver, None)
@@ -258,7 +253,8 @@ fn probe_binary_version(path: &Path, args: &[&str]) -> (Option<String>, Option<S
 
 fn extract_version_token(raw: &str) -> Option<String> {
     for tok in raw.split_whitespace() {
-        let cleaned = tok.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-');
+        let cleaned =
+            tok.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-');
         let stripped = cleaned.strip_prefix('v').unwrap_or(cleaned);
         let mut parts = stripped.split('.');
         if let (Some(a), Some(b)) = (parts.next(), parts.next())
@@ -296,12 +292,18 @@ fn docker_is_available() -> bool {
 
 fn tool_metadata(tool_id: &str) -> (&'static str, &'static str) {
     match tool_id {
-        "uv" => ("uv Python Manager", "Manages isolated Python 3.13 venv for SkillSpector"),
+        "uv" => (
+            "uv Python Manager",
+            "Manages isolated Python 3.13 venv for SkillSpector",
+        ),
         "skillspector" => (
             "NVIDIA SkillSpector",
             "Skill-native static analyzer, AST inspection, and SARIF emitter",
         ),
-        "trivy" => ("Aqua Trivy", "Lockfile vulnerabilities, IaC misconfigs, and secrets"),
+        "trivy" => (
+            "Aqua Trivy",
+            "Lockfile vulnerabilities, IaC misconfigs, and secrets",
+        ),
         "opengrep" => (
             "Opengrep + AikidoSec Rules",
             "Multi-language script SAST and custom plugin hook rules",
@@ -320,7 +322,10 @@ fn default_tool_record(tool_id: &str, layout: &VaultLayout) -> (ToolVersionRecor
         _ => &["--version"],
     };
     let (installed_version, policy_note) = probe_binary_version(&bin, version_args);
-    let status = if policy_note.as_deref().is_some_and(|n| n.contains("Windows App Control")) {
+    let status = if policy_note
+        .as_deref()
+        .is_some_and(|n| n.contains("Windows App Control"))
+    {
         "blocked_policy".to_string()
     } else if bin.is_file() && installed_version.is_some() {
         "installed".to_string()
@@ -354,9 +359,10 @@ pub fn build_tools_overview(db: &VaultDb, layout: &VaultLayout) -> Result<ToolsO
             rec.latest_version = prev.latest_version.clone();
             rec.last_checked_at = prev.last_checked_at.clone();
             if rec.status == "installed" {
-                if let (Some(inst), Some(lat)) =
-                    (rec.installed_version.as_deref(), rec.latest_version.as_deref())
-                {
+                if let (Some(inst), Some(lat)) = (
+                    rec.installed_version.as_deref(),
+                    rec.latest_version.as_deref(),
+                ) {
                     rec.status = if normalize_version_str(inst) == normalize_version_str(lat) {
                         "up_to_date".into()
                     } else {
@@ -458,7 +464,10 @@ pub async fn check_tool_versions(
     );
 
     let latest_map = [
-        ("uv", uv_res.ok().map(|r| normalize_version_str(&r.tag_name))),
+        (
+            "uv",
+            uv_res.ok().map(|r| normalize_version_str(&r.tag_name)),
+        ),
         ("skillspector", sp_res.ok()),
         (
             "trivy",
@@ -563,10 +572,9 @@ async fn resolve_asset_sha256(
         }
     }
     let sha_name = format!("{}.sha256", asset.name);
-    let sidecar = release
-        .assets
-        .iter()
-        .find(|a| a.name == sha_name || a.name.ends_with("checksums.txt") || a.name == "sha256.sum");
+    let sidecar = release.assets.iter().find(|a| {
+        a.name == sha_name || a.name.ends_with("checksums.txt") || a.name == "sha256.sum"
+    });
     if let Some(sum_asset) = sidecar {
         let resp = client
             .get(&sum_asset.browser_download_url)
@@ -593,7 +601,9 @@ async fn download_verified_asset(
         .get(&asset.browser_download_url)
         .send()
         .await
-        .map_err(|e| SkillError::NetworkOrGit(format!("Download failed for {}: {}", asset.name, e)))?;
+        .map_err(|e| {
+            SkillError::NetworkOrGit(format!("Download failed for {}: {}", asset.name, e))
+        })?;
     if !resp.status().is_success() {
         return Err(SkillError::NetworkOrGit(format!(
             "Download HTTP {} for {}",
@@ -839,10 +849,17 @@ async fn install_or_update_opengrep(
             let _ = std::fs::remove_dir_all(&rules_dir);
         }
         let clone_out = Command::new("git")
-            .args(["clone", "--depth", "1", "https://github.com/AikidoSec/opengrep-rules.git"])
+            .args([
+                "clone",
+                "--depth",
+                "1",
+                "https://github.com/AikidoSec/opengrep-rules.git",
+            ])
             .arg(&rules_dir)
             .output()
-            .map_err(|e| SkillError::NetworkOrGit(format!("git clone opengrep-rules failed: {}", e)))?;
+            .map_err(|e| {
+                SkillError::NetworkOrGit(format!("git clone opengrep-rules failed: {}", e))
+            })?;
         if !clone_out.status.success() {
             return Err(SkillError::NetworkOrGit(format!(
                 "Failed to clone AikidoSec/opengrep-rules: {}",
@@ -901,7 +918,10 @@ async fn install_or_update_skillspector(
         let pip_git = Command::new(&uv)
             .args(["pip", "install", "--python"])
             .arg(&py_bin)
-            .args(["--upgrade", "git+https://github.com/NVIDIA/SkillSpector.git"])
+            .args([
+                "--upgrade",
+                "git+https://github.com/NVIDIA/SkillSpector.git",
+            ])
             .output()
             .map_err(|e| SkillError::NetworkOrGit(format!("uv pip install git failed: {}", e)))?;
         if !pip_git.status.success() {
@@ -998,12 +1018,7 @@ mod tests {
         verify_sha256_bytes("test.zip", payload, &valid_hex).unwrap();
         verify_sha256_bytes("test.zip", payload, &format!("sha256:{}", valid_hex)).unwrap();
 
-        let err = verify_sha256_bytes(
-            "test.zip",
-            b"tampered-binary",
-            &valid_hex,
-        )
-        .unwrap_err();
+        let err = verify_sha256_bytes("test.zip", b"tampered-binary", &valid_hex).unwrap_err();
         assert!(matches!(err, SkillError::ZipSecurity(_)));
     }
 
@@ -1036,7 +1051,10 @@ mod tests {
         assert!(is_check_timestamp_stale(Some(&stale), now));
 
         assert!(is_wdac_policy_block("OS failure", Some(4551)));
-        assert!(is_wdac_policy_block("An Application Control policy has blocked this file", None));
+        assert!(is_wdac_policy_block(
+            "An Application Control policy has blocked this file",
+            None
+        ));
         assert!(!is_wdac_policy_block("No such file or directory", Some(2)));
     }
 }

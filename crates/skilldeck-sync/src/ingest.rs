@@ -126,8 +126,16 @@ pub fn parse_source_spec(raw: &str, explicit_type: Option<&str>) -> Result<Parse
 
     if let Some(kind) = explicit_type {
         match kind {
-            "local" => return Ok(ParsedSource::Local { path: PathBuf::from(trimmed) }),
-            "archive" => return Ok(ParsedSource::Archive { path: PathBuf::from(trimmed) }),
+            "local" => {
+                return Ok(ParsedSource::Local {
+                    path: PathBuf::from(trimmed),
+                });
+            }
+            "archive" => {
+                return Ok(ParsedSource::Archive {
+                    path: PathBuf::from(trimmed),
+                });
+            }
             "git" => {
                 return Ok(ParsedSource::Git {
                     url: trimmed.to_string(),
@@ -150,7 +158,9 @@ pub fn parse_source_spec(raw: &str, explicit_type: Option<&str>) -> Result<Parse
         && !trimmed.starts_with("http://")
         && !trimmed.starts_with("https://")
     {
-        return Ok(ParsedSource::Archive { path: p.to_path_buf() });
+        return Ok(ParsedSource::Archive {
+            path: p.to_path_buf(),
+        });
     }
     if p.exists()
         || trimmed.starts_with('.')
@@ -158,7 +168,9 @@ pub fn parse_source_spec(raw: &str, explicit_type: Option<&str>) -> Result<Parse
         || trimmed.starts_with('\\')
         || (trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':')
     {
-        return Ok(ParsedSource::Local { path: p.to_path_buf() });
+        return Ok(ParsedSource::Local {
+            path: p.to_path_buf(),
+        });
     }
     if trimmed.starts_with("https://")
         || trimmed.starts_with("http://")
@@ -259,13 +271,27 @@ fn ingest_into_quarantine_inner(
                 let r = req.ref_name.clone().or(ref_name);
                 let commit = hardened_git_clone(&url, r.as_deref(), src_dir)?;
                 enforce_dir_byte_cap(src_dir, config.ingest.max_bytes, quarantine_root)?;
-                ("github".to_string(), locator, Some(url), r, Some(commit), subpath)
+                (
+                    "github".to_string(),
+                    locator,
+                    Some(url),
+                    r,
+                    Some(commit),
+                    subpath,
+                )
             }
             ParsedSource::Git { url, ref_name } => {
                 let r = req.ref_name.clone().or(ref_name);
                 let commit = hardened_git_clone(&url, r.as_deref(), src_dir)?;
                 enforce_dir_byte_cap(src_dir, config.ingest.max_bytes, quarantine_root)?;
-                ("git".to_string(), url.clone(), Some(url), r, Some(commit), None)
+                (
+                    "git".to_string(),
+                    url.clone(),
+                    Some(url),
+                    r,
+                    Some(commit),
+                    None,
+                )
             }
             ParsedSource::Archive { path } => {
                 if !path.is_file() {
@@ -376,7 +402,11 @@ fn collect_repo_files_sorted(root: &Path) -> Result<Vec<(String, PathBuf)>> {
                 {
                     return Err(SkillError::UnsupportedSymlink(format!(
                         "symlink '{}' escapes repository root",
-                        if rel_prefix.is_empty() { name } else { format!("{}/{}", rel_prefix, name) }
+                        if rel_prefix.is_empty() {
+                            name
+                        } else {
+                            format!("{}/{}", rel_prefix, name)
+                        }
                     )));
                 }
                 continue;
@@ -456,7 +486,8 @@ pub fn classify_repo(src_dir: &Path, is_markdown_file: bool) -> RepoInventory {
         } else if lower == ".claude-plugin/marketplace.json" {
             has_claude_marketplace = true;
             inv.manifests_found.push(rel.clone());
-        } else if lower == ".codex-plugin/plugin.json" || lower == ".codex-plugin/marketplace.json" {
+        } else if lower == ".codex-plugin/plugin.json" || lower == ".codex-plugin/marketplace.json"
+        {
             has_codex_plugin = true;
             inv.manifests_found.push(rel.clone());
         } else if lower == ".cursor-plugin/plugin.json" {
@@ -465,7 +496,9 @@ pub fn classify_repo(src_dir: &Path, is_markdown_file: bool) -> RepoInventory {
         } else if lower == "plugin.json" {
             has_root_plugin = true;
             inv.manifests_found.push(rel.clone());
-        } else if lower == ".antigravity-plugin/plugin.json" || lower == ".gemini-plugin/plugin.json" {
+        } else if lower == ".antigravity-plugin/plugin.json"
+            || lower == ".gemini-plugin/plugin.json"
+        {
             has_antigravity_plugin = true;
             inv.manifests_found.push(rel.clone());
         } else if lower == "gemini-extension.json" {
@@ -476,7 +509,10 @@ pub fn classify_repo(src_dir: &Path, is_markdown_file: bool) -> RepoInventory {
             inv.manifests_found.push(rel.clone());
         }
 
-        if lower == "hooks/hooks.json" || lower.ends_with("/hooks/hooks.json") || lower.starts_with("hooks/") {
+        if lower == "hooks/hooks.json"
+            || lower.ends_with("/hooks/hooks.json")
+            || lower.starts_with("hooks/")
+        {
             if !inv.manifests_found.contains(rel) && file_name == "hooks.json" {
                 inv.manifests_found.push(rel.clone());
             }
@@ -547,7 +583,9 @@ pub fn classify_repo(src_dir: &Path, is_markdown_file: bool) -> RepoInventory {
             for p in plugins {
                 if let Some(pname) = p.get("name").and_then(|v| v.as_str()) {
                     let trimmed = pname.trim();
-                    if !trimmed.is_empty() && !inv.marketplace_plugins.contains(&trimmed.to_string()) {
+                    if !trimmed.is_empty()
+                        && !inv.marketplace_plugins.contains(&trimmed.to_string())
+                    {
                         inv.marketplace_plugins.push(trimmed.to_string());
                     }
                 }
@@ -599,7 +637,11 @@ pub fn classify_repo(src_dir: &Path, is_markdown_file: bool) -> RepoInventory {
     if has_codex_plugin || has_claude_marketplace || has_skills {
         inv.compatible_harnesses.push("codex".into());
     }
-    if has_root_plugin || has_antigravity_plugin || has_claude_plugin || (!has_any_plugin && has_skills) {
+    if has_root_plugin
+        || has_antigravity_plugin
+        || has_claude_plugin
+        || (!has_any_plugin && has_skills)
+    {
         inv.compatible_harnesses.push("antigravity-cli".into());
     }
     if has_gemini || has_skills {
@@ -757,13 +799,16 @@ fn stage_full_repo_item(
         "github" | "git" => "git",
         _ => "local_copy",
     };
-    let inv_json = serde_json::to_string(&inventory)
-        .map_err(|e| SkillError::Serialization(e.to_string()))?;
+    let inv_json =
+        serde_json::to_string(&inventory).map_err(|e| SkillError::Serialization(e.to_string()))?;
     db.upsert_quarantine_entry(&QuarantineEntryRecord {
         id: record.id.clone(),
         input_kind: entry_kind.to_string(),
         source_label: record.source_locator.clone(),
-        local_path: layout.quarantine_item_dir(item_id).to_string_lossy().to_string(),
+        local_path: layout
+            .quarantine_item_dir(item_id)
+            .to_string_lossy()
+            .to_string(),
         size_bytes: total_size_bytes,
         latest_scan_run_id: None,
         created_at: record.created_at.clone(),
@@ -915,8 +960,8 @@ pub fn ingest_markdown_into_quarantine(
     let staged_hash = compute_skill_hash(&src_dir)?;
     let now = now_rfc3339();
     let inventory = classify_repo(&src_dir, true);
-    let inv_json = serde_json::to_string(&inventory)
-        .map_err(|e| SkillError::Serialization(e.to_string()))?;
+    let inv_json =
+        serde_json::to_string(&inventory).map_err(|e| SkillError::Serialization(e.to_string()))?;
 
     let record = QuarantineItemRecord {
         id: item_id.clone(),
@@ -1248,8 +1293,9 @@ fn extract_targz_safe(archive_path: &Path, dest: &Path, config: &GlobalConfig) -
             .map_err(|e| SkillError::ZipSecurity(format!("tar path error: {}", e)))?
             .to_string_lossy()
             .to_string();
-        let rel = validate_skill_rel_path(&raw_rel)
-            .map_err(|_| SkillError::ZipSecurity(format!("tar path traversal '{}' rejected", raw_rel)))?;
+        let rel = validate_skill_rel_path(&raw_rel).map_err(|_| {
+            SkillError::ZipSecurity(format!("tar path traversal '{}' rejected", raw_rel))
+        })?;
 
         let out_path = dest.join(rel);
         if etype.is_dir() {
@@ -1277,7 +1323,10 @@ fn extract_targz_safe(archive_path: &Path, dest: &Path, config: &GlobalConfig) -
 }
 
 /// Discovers `SKILL.md` directories up to depth 5 (skipping `.git`, `node_modules`, `target`).
-fn discover_skill_dirs(root: &Path, requested_subpath: Option<&str>) -> Result<Vec<(String, PathBuf)>> {
+fn discover_skill_dirs(
+    root: &Path,
+    requested_subpath: Option<&str>,
+) -> Result<Vec<(String, PathBuf)>> {
     if let Some(sub) = requested_subpath {
         let clean = validate_skill_rel_path(sub)?;
         let candidate = root.join(&clean);
@@ -1355,7 +1404,8 @@ mod tests {
         {
             let f = std::fs::File::create(&slip_zip).unwrap();
             let mut zw = zip::ZipWriter::new(f);
-            zw.start_file("../../evil.txt", SimpleFileOptions::default()).unwrap();
+            zw.start_file("../../evil.txt", SimpleFileOptions::default())
+                .unwrap();
             zw.write_all(b"pwn").unwrap();
             zw.finish().unwrap();
         }
@@ -1368,7 +1418,8 @@ mod tests {
         {
             let f = std::fs::File::create(&bomb_zip).unwrap();
             let mut zw = zip::ZipWriter::new(f);
-            zw.start_file("SKILL.md", SimpleFileOptions::default()).unwrap();
+            zw.start_file("SKILL.md", SimpleFileOptions::default())
+                .unwrap();
             // 1 MiB of zeroes compresses to ~1 KiB (> 100:1 ratio)
             let zeros = vec![b'A'; 1024 * 1024];
             zw.write_all(&zeros).unwrap();
@@ -1399,9 +1450,17 @@ mod tests {
         )
         .unwrap();
         std::fs::write(repo.join("hooks/hooks.json"), r#"{"hooks":{}}"#).unwrap();
-        std::fs::write(repo.join("SKILL.md"), "---\nname: clean-root\ndescription: ok\n---\nhi\n").unwrap();
+        std::fs::write(
+            repo.join("SKILL.md"),
+            "---\nname: clean-root\ndescription: ok\n---\nhi\n",
+        )
+        .unwrap();
         std::fs::write(repo.join("scripts/helper.py"), "print('ok')\n").unwrap();
-        std::fs::write(repo.join("node_modules/pkg/index.js"), "module.exports = 1;\n").unwrap();
+        std::fs::write(
+            repo.join("node_modules/pkg/index.js"),
+            "module.exports = 1;\n",
+        )
+        .unwrap();
         std::fs::write(repo.join("README.md"), "# Repo readme\n").unwrap();
 
         let outcome = ingest_into_quarantine(
@@ -1448,8 +1507,16 @@ mod tests {
 
         let repo = tmp.path().join("mcp-repo");
         std::fs::create_dir_all(&repo).unwrap();
-        std::fs::write(repo.join(".mcp.json"), r#"{"mcpServers":{"demo":{"command":"npx"}}}"#).unwrap();
-        std::fs::write(repo.join("package.json"), r#"{"name":"demo-mcp","version":"1.0.0"}"#).unwrap();
+        std::fs::write(
+            repo.join(".mcp.json"),
+            r#"{"mcpServers":{"demo":{"command":"npx"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("package.json"),
+            r#"{"name":"demo-mcp","version":"1.0.0"}"#,
+        )
+        .unwrap();
 
         let outcome = ingest_into_quarantine(
             &db,

@@ -154,7 +154,13 @@ pub fn lint_single_skill(
         {
             continue;
         }
-        let clean = raw_link.split('#').next().unwrap_or(raw_link).split('?').next().unwrap_or(raw_link);
+        let clean = raw_link
+            .split('#')
+            .next()
+            .unwrap_or(raw_link)
+            .split('?')
+            .next()
+            .unwrap_or(raw_link);
         if clean.is_empty() {
             continue;
         }
@@ -164,7 +170,10 @@ pub fn lint_single_skill(
                 rule_id: "spec.broken_relative_link".into(),
                 severity: "warn".into(),
                 target_id: None,
-                message: format!("relative link '{}' does not exist inside skill directory", raw_link),
+                message: format!(
+                    "relative link '{}' does not exist inside skill directory",
+                    raw_link
+                ),
             });
         }
     }
@@ -351,7 +360,8 @@ pub fn detect_trigger_overlaps(
             }
             let sim = dot / denom;
             if sim >= threshold {
-                shared_scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                shared_scored
+                    .sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
                 let shared_terms = shared_scored
                     .into_iter()
                     .take(6)
@@ -378,9 +388,9 @@ pub fn detect_trigger_overlaps(
 
 fn tokenize_trigger_text(slug: &str, desc: &str) -> Vec<String> {
     const STOP: &[&str] = &[
-        "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "in", "into", "is",
-        "it", "of", "on", "or", "that", "the", "this", "to", "use", "when", "with", "skill",
-        "user", "asks", "help", "agent",
+        "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "in", "into", "is", "it",
+        "of", "on", "or", "that", "the", "this", "to", "use", "when", "with", "skill", "user",
+        "asks", "help", "agent",
     ];
     let combined = format!("{} {}", slug, desc).to_ascii_lowercase();
     let unigrams: Vec<String> = combined

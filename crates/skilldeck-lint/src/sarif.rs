@@ -341,7 +341,10 @@ pub fn canonicalize_category(
         }
     }
 
-    if let Some(tags) = rule_props.and_then(|p| p.get("tags")).and_then(|t| t.as_array()) {
+    if let Some(tags) = rule_props
+        .and_then(|p| p.get("tags"))
+        .and_then(|t| t.as_array())
+    {
         for t in tags {
             if let Some(s) = t.as_str() {
                 let c = canonical_category_alias(&s.to_ascii_lowercase());
@@ -352,7 +355,11 @@ pub fn canonicalize_category(
         }
     }
 
-    let combined = format!("{} {}", rule_id.to_ascii_lowercase(), message.to_ascii_lowercase());
+    let combined = format!(
+        "{} {}",
+        rule_id.to_ascii_lowercase(),
+        message.to_ascii_lowercase()
+    );
     canonical_category_alias(&combined)
 }
 
@@ -361,7 +368,11 @@ fn canonical_category_alias(text: &str) -> String {
         "prompt-injection".into()
     } else if text.contains("exfil") || text.contains("egress") || text.contains("upload") {
         "exfiltration".into()
-    } else if text.contains("secret") || text.contains("credential") || text.contains("token") || text.contains("api-key") {
+    } else if text.contains("secret")
+        || text.contains("credential")
+        || text.contains("token")
+        || text.contains("api-key")
+    {
         "secret".into()
     } else if text.contains("cve-") || text.contains("vulnerability") || text.contains("vuln") {
         "vulnerability".into()
@@ -372,9 +383,17 @@ fn canonical_category_alias(text: &str) -> String {
         || text.contains("eval")
     {
         "execution".into()
-    } else if text.contains("priv") || text.contains("lp") || text.contains("allowed-tools") || text.contains("escalation") {
+    } else if text.contains("priv")
+        || text.contains("lp")
+        || text.contains("allowed-tools")
+        || text.contains("escalation")
+    {
         "privilege".into()
-    } else if text.contains("bidi") || text.contains("unicode") || text.contains("ansi") || text.contains("obfusc") {
+    } else if text.contains("bidi")
+        || text.contains("unicode")
+        || text.contains("ansi")
+        || text.contains("obfusc")
+    {
         "obfuscation".into()
     } else if text.contains("misconfig") || text.contains("persistence") || text.contains("hook") {
         "misconfig".into()
@@ -456,7 +475,12 @@ pub fn parse_sarif_json(
                         .and_then(|a| a.uri.as_deref())
                         .unwrap_or("SKILL.md");
                     let norm = normalize_sarif_path(uri, target_root);
-                    let line = pl.region.as_ref().and_then(|r| r.start_line).unwrap_or(1).max(1);
+                    let line = pl
+                        .region
+                        .as_ref()
+                        .and_then(|r| r.start_line)
+                        .unwrap_or(1)
+                        .max(1);
                     (norm, line)
                 })
                 .unwrap_or_else(|| ("SKILL.md".to_string(), 1));
@@ -588,12 +612,16 @@ pub fn deduplicate_findings(items: Vec<NormalizedFinding>) -> Vec<NormalizedFind
             {
                 existing.rule_id = format!("{}, {}", existing.rule_id, item.rule_id);
             }
-            let unique_fps: BTreeSet<&str> = [existing.fingerprint.as_str(), item.fingerprint.as_str()]
-                .into_iter()
-                .collect();
+            let unique_fps: BTreeSet<&str> =
+                [existing.fingerprint.as_str(), item.fingerprint.as_str()]
+                    .into_iter()
+                    .collect();
             if unique_fps.len() > 1 {
-                existing.fingerprint =
-                    stable_finding_fingerprint(&existing.rule_id, &existing.file_path, existing.start_line);
+                existing.fingerprint = stable_finding_fingerprint(
+                    &existing.rule_id,
+                    &existing.file_path,
+                    existing.start_line,
+                );
             }
         } else {
             let mut first = item;
@@ -610,6 +638,37 @@ pub fn deduplicate_findings(items: Vec<NormalizedFinding>) -> Vec<NormalizedFind
             .then_with(|| a.start_line.cmp(&b.start_line))
     });
     out
+}
+
+/// Re-roots findings from an engine that ran on a subdirectory (e.g. SkillSpector on `skills/`)
+/// so paths are relative to the scan root. Recomputes attack surface and any path-derived fingerprint.
+pub fn rebase_finding_paths(findings: &mut [NormalizedFinding], prefix: &str) {
+    let prefix = prefix.replace('\\', "/").trim_matches('/').to_string();
+    if prefix.is_empty() {
+        return;
+    }
+    let with_slash = format!("{}/", prefix);
+    for f in findings.iter_mut() {
+        if f.file_path.starts_with(&with_slash)
+            || f.file_path.starts_with('/')
+            || f.file_path.contains(':')
+        {
+            continue;
+        }
+        let path_derived =
+            f.fingerprint == stable_finding_fingerprint(&f.rule_id, &f.file_path, f.start_line);
+        f.file_path = format!("{}{}", with_slash, f.file_path);
+        f.attack_surface = classify_attack_surface(&f.file_path, &f.category).to_string();
+        if path_derived {
+            f.fingerprint = stable_finding_fingerprint(&f.rule_id, &f.file_path, f.start_line);
+            let scheme = f.id.split(':').next().unwrap_or("sarif").to_string();
+            f.id = format!(
+                "{}:{}",
+                scheme,
+                &f.fingerprint[..f.fingerprint.len().min(16)]
+            );
+        }
+    }
 }
 
 fn stable_finding_fingerprint(rule_id: &str, file_path: &str, start_line: usize) -> String {
@@ -680,26 +739,51 @@ mod tests {
 
         assert_eq!(all.len(), 3);
         let deduped = deduplicate_findings(all);
-        assert_eq!(deduped.len(), 2, "overlapping execution hit on hooks/install.sh:12 must merge");
+        assert_eq!(
+            deduped.len(),
+            2,
+            "overlapping execution hit on hooks/install.sh:12 must merge"
+        );
 
-        let exec_hit = deduped.iter().find(|f| f.file_path == "hooks/install.sh").unwrap();
+        let exec_hit = deduped
+            .iter()
+            .find(|f| f.file_path == "hooks/install.sh")
+            .unwrap();
         assert_eq!(exec_hit.engines, vec!["SkillSpector", "Opengrep"]);
         assert_eq!(exec_hit.engine_display, "SkillSpector + Opengrep");
         assert_eq!(exec_hit.severity, Severity::Critical);
         assert!(exec_hit.rule_id.contains("SE-01"));
         assert!(exec_hit.rule_id.contains("skilldeck.hooks.curl-pipe-shell"));
 
-        let trivy_hit = deduped.iter().find(|f| f.file_path == "package-lock.json").unwrap();
+        let trivy_hit = deduped
+            .iter()
+            .find(|f| f.file_path == "package-lock.json")
+            .unwrap();
         assert_eq!(trivy_hit.engine_display, "Trivy");
         assert_eq!(trivy_hit.severity, Severity::High);
         assert_eq!(trivy_hit.category, "vulnerability");
         assert_eq!(trivy_hit.attack_surface, "deps_secrets");
         assert_eq!(exec_hit.attack_surface, "config_hooks");
-        assert_eq!(classify_attack_surface("skills/pr/SKILL.md", "prompt_injection"), "skills");
-        assert_eq!(classify_attack_surface("scripts/helper.py", "execution"), "code");
-        assert_eq!(classify_attack_surface("scripts/deploy.py", "secret"), "deps_secrets");
-        assert_eq!(classify_attack_surface("docker-compose.yml", "misconfig"), "deps_secrets");
-        assert_eq!(classify_attack_surface("hooks/hooks.json", "misconfig"), "config_hooks");
+        assert_eq!(
+            classify_attack_surface("skills/pr/SKILL.md", "prompt_injection"),
+            "skills"
+        );
+        assert_eq!(
+            classify_attack_surface("scripts/helper.py", "execution"),
+            "code"
+        );
+        assert_eq!(
+            classify_attack_surface("scripts/deploy.py", "secret"),
+            "deps_secrets"
+        );
+        assert_eq!(
+            classify_attack_surface("docker-compose.yml", "misconfig"),
+            "deps_secrets"
+        );
+        assert_eq!(
+            classify_attack_surface("hooks/hooks.json", "misconfig"),
+            "config_hooks"
+        );
     }
 
     #[test]
@@ -729,5 +813,33 @@ mod tests {
         let errs = extract_sarif_execution_errors(broken_og);
         assert_eq!(errs.len(), 1);
         assert!(errs[0].contains("Unknown language"));
+    }
+
+    #[test]
+    fn rebase_finding_paths_reroots_subdir_engine_output() {
+        let sarif = r#"{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"SkillSpector","rules":[]}},
+          "results":[
+            {"ruleId":"AS1","level":"error","message":{"text":"a"},
+             "locations":[{"physicalLocation":{"artifactLocation":{"uri":"misc/guard/SKILL.md"},"region":{"startLine":24}}}]},
+            {"ruleId":"AS1","level":"error","message":{"text":"b"},
+             "locations":[{"physicalLocation":{"artifactLocation":{"uri":"skills/already/SKILL.md"},"region":{"startLine":3}}}]}
+          ]}]}"#;
+        let mut found = parse_sarif_json(sarif, "SkillSpector", None).unwrap();
+        let before = found[0].fingerprint.clone();
+        rebase_finding_paths(&mut found, "skills\\");
+        assert_eq!(found[0].file_path, "skills/misc/guard/SKILL.md");
+        assert_eq!(found[0].attack_surface, "skills");
+        assert_ne!(
+            found[0].fingerprint, before,
+            "path-derived fingerprint must follow the new path"
+        );
+        assert_eq!(
+            found[0].fingerprint,
+            stable_finding_fingerprint("AS1", "skills/misc/guard/SKILL.md", 24)
+        );
+        // Already-rooted paths are not double-prefixed; empty prefix is a no-op.
+        assert_eq!(found[1].file_path, "skills/already/SKILL.md");
+        rebase_finding_paths(&mut found, "");
+        assert_eq!(found[0].file_path, "skills/misc/guard/SKILL.md");
     }
 }

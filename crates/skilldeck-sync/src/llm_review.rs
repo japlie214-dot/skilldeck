@@ -136,7 +136,10 @@ pub struct SanitizedCliSpec {
     pub isolation_badge: String,
 }
 
-fn find_executable_in_path_or_fallbacks(names: &[&str], extra_paths: &[PathBuf]) -> Option<PathBuf> {
+fn find_executable_in_path_or_fallbacks(
+    names: &[&str],
+    extra_paths: &[PathBuf],
+) -> Option<PathBuf> {
     for p in extra_paths {
         if p.is_file() {
             return Some(p.clone());
@@ -256,7 +259,11 @@ pub fn detect_cli_harnesses() -> Vec<CliHarnessStatus> {
 }
 
 pub fn detect_api_providers() -> Vec<ApiProviderOption> {
-    let has_env = |name: &str| std::env::var(name).map(|v| !v.trim().is_empty()).unwrap_or(false);
+    let has_env = |name: &str| {
+        std::env::var(name)
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+    };
     vec![
         ApiProviderOption {
             id: "openai".into(),
@@ -270,7 +277,11 @@ pub fn detect_api_providers() -> Vec<ApiProviderOption> {
             label: "Anthropic".into(),
             env_hint: "ANTHROPIC_API_KEY".into(),
             key_present: has_env("ANTHROPIC_API_KEY"),
-            recommended_models: vec!["claude-sonnet-4-6".into(), "claude-opus-4-6".into(), "claude-haiku-4-5".into()],
+            recommended_models: vec![
+                "claude-sonnet-4-6".into(),
+                "claude-opus-4-6".into(),
+                "claude-haiku-4-5".into(),
+            ],
         },
         ApiProviderOption {
             id: "gemini".into(),
@@ -284,7 +295,10 @@ pub fn detect_api_providers() -> Vec<ApiProviderOption> {
             label: "NVIDIA NIM (build.nvidia.com)".into(),
             env_hint: "NVIDIA_API_KEY".into(),
             key_present: has_env("NVIDIA_API_KEY") || has_env("NVAPI_KEY"),
-            recommended_models: vec!["meta/llama-3.3-70b-instruct".into(), "deepseek-ai/deepseek-r1".into()],
+            recommended_models: vec![
+                "meta/llama-3.3-70b-instruct".into(),
+                "deepseek-ai/deepseek-r1".into(),
+            ],
         },
         ApiProviderOption {
             id: "ollama".into(),
@@ -461,7 +475,10 @@ pub fn build_roaming_cli_invocation_spec(
                 args.push("--tools".to_string());
                 args.push("Read,Glob,Grep".to_string());
                 args.push("--allowedTools".to_string());
-                args.push(format!("Read({}/**),Glob({}/**),Grep({}/**)", clean, clean, clean));
+                args.push(format!(
+                    "Read({}/**),Glob({}/**),Grep({}/**)",
+                    clean, clean, clean
+                ));
                 args.push("--permission-mode".to_string());
                 args.push("dontAsk".to_string());
                 normalized_src
@@ -739,10 +756,7 @@ pub fn parse_llm_verdict_json(
             .and_then(|v| v.as_str())
         {
             candidate = text_str.to_string();
-        } else if let Some(text_str) = val
-            .pointer("/content/0/text")
-            .and_then(|v| v.as_str())
-        {
+        } else if let Some(text_str) = val.pointer("/content/0/text").and_then(|v| v.as_str()) {
             candidate = text_str.to_string();
         }
     }
@@ -868,12 +882,18 @@ async fn run_sanitized_cli_bridge(
         drop(stdin);
     }
 
-    let output = tokio::time::timeout(Duration::from_secs(LLM_TIMEOUT_SECS), child.wait_with_output())
-        .await
-        .map_err(|_| {
-            SkillError::NetworkOrGit(format!("CLI harness '{}' timed out after {}s", harness, LLM_TIMEOUT_SECS))
-        })?
-        .map_err(|e| SkillError::NetworkOrGit(format!("CLI execution error: {}", e)))?;
+    let output = tokio::time::timeout(
+        Duration::from_secs(LLM_TIMEOUT_SECS),
+        child.wait_with_output(),
+    )
+    .await
+    .map_err(|_| {
+        SkillError::NetworkOrGit(format!(
+            "CLI harness '{}' timed out after {}s",
+            harness, LLM_TIMEOUT_SECS
+        ))
+    })?
+    .map_err(|e| SkillError::NetworkOrGit(format!("CLI execution error: {}", e)))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -912,22 +932,19 @@ async fn run_api_llm_review(
     let sp_bin = skillspector_binary_path(layout);
     if sp_bin.is_file() && config.api_provider != "ollama" {
         let mut cmd = Command::new(&sp_bin);
-        cmd.args([
-            "scan",
-            &target_path.to_string_lossy(),
-            "--format",
-            "json",
-        ])
-        .kill_on_drop(true)
-        .env("SKILLSPECTOR_PROVIDER", &config.api_provider)
-        .env("SKILLSPECTOR_REASONING_EFFORT", eff)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        cmd.args(["scan", &target_path.to_string_lossy(), "--format", "json"])
+            .kill_on_drop(true)
+            .env("SKILLSPECTOR_PROVIDER", &config.api_provider)
+            .env("SKILLSPECTOR_REASONING_EFFORT", eff)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         if let Some(m) = config.model.as_deref().filter(|s| !s.trim().is_empty()) {
             cmd.env("SKILLSPECTOR_MODEL", m.trim());
         }
-        if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(LLM_TIMEOUT_SECS), cmd.output()).await {
+        if let Ok(Ok(out)) =
+            tokio::time::timeout(Duration::from_secs(LLM_TIMEOUT_SECS), cmd.output()).await
+        {
             let stdout_err = format!(
                 "{}\n{}",
                 String::from_utf8_lossy(&out.stdout),
@@ -987,7 +1004,10 @@ async fn run_api_llm_review(
                     resp.text().await.unwrap_or_default()
                 )));
             }
-            let raw = resp.text().await.map_err(|e| SkillError::NetworkOrGit(e.to_string()))?;
+            let raw = resp
+                .text()
+                .await
+                .map_err(|e| SkillError::NetworkOrGit(e.to_string()))?;
             parse_llm_verdict_json(&raw, "api", provider, Some(model), eff, "Direct API", false)
         }
         "gemini" => {
@@ -1022,12 +1042,16 @@ async fn run_api_llm_review(
                     resp.text().await.unwrap_or_default()
                 )));
             }
-            let val: serde_json::Value =
-                resp.json().await.map_err(|e| SkillError::NetworkOrGit(e.to_string()))?;
+            let val: serde_json::Value = resp
+                .json()
+                .await
+                .map_err(|e| SkillError::NetworkOrGit(e.to_string()))?;
             let text = val
                 .pointer("/candidates/0/content/parts/0/text")
                 .and_then(|v| v.as_str())
-                .ok_or_else(|| SkillError::Serialization("Gemini returned empty response".into()))?;
+                .ok_or_else(|| {
+                    SkillError::Serialization("Gemini returned empty response".into())
+                })?;
             parse_llm_verdict_json(text, "api", provider, Some(model), eff, "Direct API", false)
         }
         _ => {
@@ -1061,10 +1085,7 @@ async fn run_api_llm_review(
             ));
             if !env_key.is_empty() {
                 let key = std::env::var(env_key).map_err(|_| {
-                    SkillError::InvalidArgs(format!(
-                        "{} environment variable is not set",
-                        env_key
-                    ))
+                    SkillError::InvalidArgs(format!("{} environment variable is not set", env_key))
                 })?;
                 req = req.bearer_auth(key);
             }
@@ -1086,7 +1107,10 @@ async fn run_api_llm_review(
                     resp.text().await.unwrap_or_default()
                 )));
             }
-            let raw = resp.text().await.map_err(|e| SkillError::NetworkOrGit(e.to_string()))?;
+            let raw = resp
+                .text()
+                .await
+                .map_err(|e| SkillError::NetworkOrGit(e.to_string()))?;
             parse_llm_verdict_json(&raw, "api", provider, Some(model), eff, "Direct API", false)
         }
     }
@@ -1172,7 +1196,10 @@ mod tests {
         assert!(cc.args.contains(&r#"{"disableAllHooks":true}"#.to_string()));
         assert!(cc.args.windows(2).any(|w| w == ["--effort", "medium"]));
         assert!(cc.args.windows(2).any(|w| w == ["--model", "sonnet"]));
-        assert!(!cc.args.contains(&"--bare".to_string()), "must preserve OAuth login");
+        assert!(
+            !cc.args.contains(&"--bare".to_string()),
+            "must preserve OAuth login"
+        );
         assert!(cc.env_remove.contains(&"OPENAI_API_KEY".to_string()));
 
         // 2. Codex CLI (`codex`) -> Clean context + dynamic skills disable + output schema
@@ -1198,7 +1225,11 @@ mod tests {
             "--ephemeral".to_string(),
         ]));
         assert!(codex.args.contains(&"mcp_servers={}".to_string()));
-        assert!(codex.args.contains(&r#"model_reasoning_effort="high""#.to_string()));
+        assert!(
+            codex
+                .args
+                .contains(&r#"model_reasoning_effort="high""#.to_string())
+        );
         assert!(codex.args.iter().any(|a| {
             a == r#"skills.config=[{name="unslop",enabled=false},{name="watch",enabled=false}]"#
         }));
@@ -1219,7 +1250,11 @@ mod tests {
         .unwrap();
         assert_eq!(agy.isolation_badge, "Global MCP/plugins active");
         assert_eq!(agy.args[0], "-p");
-        assert!(agy.args.windows(2).any(|w| w == ["--print-timeout", "120s"]));
+        assert!(
+            agy.args
+                .windows(2)
+                .any(|w| w == ["--print-timeout", "120s"])
+        );
         assert!(agy.stdin_payload.is_none());
 
         // 4. Field roaming spec for `cc` locks Read/Glob/Grep to <src>/** without Bash/Edit and strips \\?\
@@ -1238,8 +1273,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(roam_cc.cwd, PathBuf::from(r"C:\vault\quarantine\q1\src"));
-        assert!(roam_cc.args.windows(2).any(|w| w == ["--tools", "Read,Glob,Grep"]));
-        assert!(roam_cc.args.windows(2).any(|w| w == ["--permission-mode", "dontAsk"]));
+        assert!(
+            roam_cc
+                .args
+                .windows(2)
+                .any(|w| w == ["--tools", "Read,Glob,Grep"])
+        );
+        assert!(
+            roam_cc
+                .args
+                .windows(2)
+                .any(|w| w == ["--permission-mode", "dontAsk"])
+        );
         assert!(roam_cc.args.iter().any(|a| {
             a == "Read(C:/vault/quarantine/q1/src/**),Glob(C:/vault/quarantine/q1/src/**),Grep(C:/vault/quarantine/q1/src/**)"
         }));
@@ -1259,7 +1304,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(roam_codex.cwd, PathBuf::from(r"C:\vault\quarantine\q1\src"));
-        assert!(roam_codex.args.windows(2).any(|w| w == ["-C", r"C:\vault\quarantine\q1\src"]));
+        assert!(
+            roam_codex
+                .args
+                .windows(2)
+                .any(|w| w == ["-C", r"C:\vault\quarantine\q1\src"])
+        );
 
         // 5. Verify VERDICT_SCHEMA_JSON obeys OpenAI strict schema rule (additionalProperties: false -> every property required)
         fn assert_strict_schema(v: &serde_json::Value) {
@@ -1392,16 +1442,9 @@ mod tests {
             r#"{"verdict":"UNKNOWN","summary":"oops"}"#,
             r#"{"verdict":"APPROVE","summary":"   "}"#,
         ] {
-            let err = parse_llm_verdict_json(
-                bad,
-                "api",
-                "openai",
-                None,
-                "medium",
-                "Direct API",
-                false,
-            )
-            .unwrap_err();
+            let err =
+                parse_llm_verdict_json(bad, "api", "openai", None, "medium", "Direct API", false)
+                    .unwrap_err();
             assert!(
                 matches!(err, SkillError::Serialization(_)),
                 "expected Serialization error for {}, got {:?}",

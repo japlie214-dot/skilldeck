@@ -5,9 +5,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 use tokio::process::Command;
 
-use skilldeck_core::{
-    MarketplaceRecord, Result, SkillError, VaultDb, now_rfc3339, user_home_dir,
-};
+use skilldeck_core::{MarketplaceRecord, Result, SkillError, VaultDb, now_rfc3339, user_home_dir};
 
 use crate::ingest::classify_repo;
 use crate::llm_review::resolve_cli_binary;
@@ -235,7 +233,10 @@ pub fn ensure_native_cli_supported(harness_id: &str) -> Result<()> {
 fn validate_cli_token(label: &str, value: &str) -> Result<String> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
-        return Err(SkillError::InvalidArgs(format!("{} cannot be empty", label)));
+        return Err(SkillError::InvalidArgs(format!(
+            "{} cannot be empty",
+            label
+        )));
     }
     if trimmed.chars().any(|c| c.is_control() || c == '\0') {
         return Err(SkillError::InvalidArgs(format!(
@@ -536,11 +537,7 @@ pub fn build_update_commands(
 
     match harness_id {
         "claude-code" => {
-            let mut mp_args = vec![
-                "plugin".into(),
-                "marketplace".into(),
-                "update".into(),
-            ];
+            let mut mp_args = vec!["plugin".into(), "marketplace".into(), "update".into()];
             if let Some(mp) = marketplace_name.map(str::trim).filter(|s| !s.is_empty()) {
                 mp_args.push(validate_cli_token("marketplace", mp)?);
             }
@@ -674,7 +671,10 @@ pub fn build_uninstall_command(
 }
 
 /// Inspects Quarantine `src/` (or legacy `staged/`) manifests and returns compatible harnesses + preview commands.
-pub fn detect_compatible_harnesses(staged_dir: &Path, source_or_slug: &str) -> Vec<CompatibleHarnessOption> {
+pub fn detect_compatible_harnesses(
+    staged_dir: &Path,
+    source_or_slug: &str,
+) -> Vec<CompatibleHarnessOption> {
     let inv = classify_repo(staged_dir, false);
     let default_plugin = resolve_default_marketplace_plugin(staged_dir);
 
@@ -724,7 +724,10 @@ pub fn detect_compatible_harnesses(staged_dir: &Path, source_or_slug: &str) -> V
                 },
             ),
             "antigravity-cli" => (
-                has_root_plugin || has_antigravity || has_claude_plugin || (!has_any_plugin && has_skills),
+                has_root_plugin
+                    || has_antigravity
+                    || has_claude_plugin
+                    || (!has_any_plugin && has_skills),
                 if has_root_plugin || has_antigravity {
                     "plugin.json / .antigravity-plugin manifest detected"
                 } else if has_claude_plugin {
@@ -764,13 +767,19 @@ pub fn detect_compatible_harnesses(staged_dir: &Path, source_or_slug: &str) -> V
         } else {
             None
         };
-        let preview = build_install_commands(&cap.harness_id, preview_prog, source_or_slug, preview_mp, None)
-            .ok()
-            .and_then(|v| {
-                let cmds: Vec<String> = v.into_iter().map(|s| s.display_command).collect();
-                (!cmds.is_empty()).then(|| cmds.join(" && "))
-            })
-            .unwrap_or_default();
+        let preview = build_install_commands(
+            &cap.harness_id,
+            preview_prog,
+            source_or_slug,
+            preview_mp,
+            None,
+        )
+        .ok()
+        .and_then(|v| {
+            let cmds: Vec<String> = v.into_iter().map(|s| s.display_command).collect();
+            (!cmds.is_empty()).then(|| cmds.join(" && "))
+        })
+        .unwrap_or_default();
 
         out.push(CompatibleHarnessOption {
             harness_id: cap.harness_id,
@@ -798,8 +807,7 @@ pub fn sync_claude_marketplaces_from_dir(db: &VaultDb, cc_dir: &Path) -> Result<
     let known_path = cc_dir.join("plugins/known_marketplaces.json");
     if known_path.is_file()
         && let Ok(raw) = std::fs::read_to_string(&known_path)
-        && let Ok(map) =
-            serde_json::from_str::<BTreeMap<String, ClaudeKnownMarketplaceEntry>>(&raw)
+        && let Ok(map) = serde_json::from_str::<BTreeMap<String, ClaudeKnownMarketplaceEntry>>(&raw)
     {
         let mut records = Vec::new();
         for (name, entry) in map {
@@ -934,7 +942,13 @@ mod tests {
         assert_eq!(codex_url.len(), 2);
         assert_eq!(
             codex_url[0].args,
-            vec!["plugin", "marketplace", "add", "https://github.com/mattpocock/skills", "--json"]
+            vec![
+                "plugin",
+                "marketplace",
+                "add",
+                "https://github.com/mattpocock/skills",
+                "--json"
+            ]
         );
         assert_eq!(
             codex_url[1].args,
@@ -978,7 +992,13 @@ mod tests {
         assert_eq!(copilot[0].args, vec!["plugin", "install", "review-pr"]);
 
         // Pluto negative checks
-        for obs in ["opencode", "cursor", "claude-desktop-code", "windsurf", "amp"] {
+        for obs in [
+            "opencode",
+            "cursor",
+            "claude-desktop-code",
+            "windsurf",
+            "amp",
+        ] {
             let err = build_uninstall_command(obs, PathBuf::from(obs), "demo", None).unwrap_err();
             assert!(matches!(err, SkillError::BlockedByPolicy(_)));
         }
@@ -1020,13 +1040,26 @@ mod tests {
     fn compatible_harness_detection_reads_plugin_manifests() {
         let tmp = tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join(".claude-plugin")).unwrap();
-        std::fs::write(tmp.path().join(".claude-plugin/plugin.json"), r#"{"name":"plug"}"#).unwrap();
+        std::fs::write(
+            tmp.path().join(".claude-plugin/plugin.json"),
+            r#"{"name":"plug"}"#,
+        )
+        .unwrap();
         std::fs::write(tmp.path().join("gemini-extension.json"), "{}").unwrap();
 
         let opts = detect_compatible_harnesses(tmp.path(), "https://github.com/acme/plug");
-        assert!(opts.iter().any(|o| o.harness_id == "claude-code" && o.compatible));
-        assert!(opts.iter().any(|o| o.harness_id == "gemini-cli" && o.compatible));
-        assert!(opts.iter().any(|o| o.harness_id == "antigravity-cli" && o.compatible));
+        assert!(
+            opts.iter()
+                .any(|o| o.harness_id == "claude-code" && o.compatible)
+        );
+        assert!(
+            opts.iter()
+                .any(|o| o.harness_id == "gemini-cli" && o.compatible)
+        );
+        assert!(
+            opts.iter()
+                .any(|o| o.harness_id == "antigravity-cli" && o.compatible)
+        );
 
         // Marketplace-only bundle without plugin.json (like agent-browser) must be compatible with claude-code & codex, not agy
         let tmp_mp = tempdir().unwrap();
@@ -1036,10 +1069,21 @@ mod tests {
             r#"{"name":"agent-browser","plugins":[{"name":"agent-browser","source":"./"}]}"#,
         )
         .unwrap();
-        let opts_mp = detect_compatible_harnesses(tmp_mp.path(), "https://github.com/vercel-labs/agent-browser");
-        assert!(opts_mp.iter().any(|o| o.harness_id == "claude-code" && o.compatible && o.preview_command.contains("agent-browser@agent-browser")));
-        assert!(opts_mp.iter().any(|o| o.harness_id == "codex" && o.compatible && o.preview_command.contains("agent-browser@agent-browser")));
-        assert!(opts_mp.iter().any(|o| o.harness_id == "antigravity-cli" && !o.compatible));
+        let opts_mp = detect_compatible_harnesses(
+            tmp_mp.path(),
+            "https://github.com/vercel-labs/agent-browser",
+        );
+        assert!(opts_mp.iter().any(|o| o.harness_id == "claude-code"
+            && o.compatible
+            && o.preview_command.contains("agent-browser@agent-browser")));
+        assert!(opts_mp.iter().any(|o| o.harness_id == "codex"
+            && o.compatible
+            && o.preview_command.contains("agent-browser@agent-browser")));
+        assert!(
+            opts_mp
+                .iter()
+                .any(|o| o.harness_id == "antigravity-cli" && !o.compatible)
+        );
     }
 
     #[test]
