@@ -571,3 +571,30 @@ export interface McpDiscoveryResult {
   scanned_sources: string[];
   warnings: string[];
 }
+
+export interface PluginUpdateStatus {
+  plugin_id: string;
+  scope: string;
+  installed_version: string | null;
+  latest_version: string | null;
+  update_available: boolean | null;
+  note: string | null;
+}
+
+export interface MarketplaceUpdateStatus {
+  harness_id: string;
+  name: string;
+  source_url: string;
+  source_kind: string;
+  catalog_behind: boolean | null;
+  note: string | null;
+  plugins: PluginUpdateStatus[];
+  update_available: boolean;
+}
+
+export interface MarketplaceUpdatesResult {
+  marketplaces: MarketplaceUpdateStatus[];
+  remote_checked_at: string | null;
+  remote_checked_now: boolean;
+  warnings: string[];
+}

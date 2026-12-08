@@ -8,6 +8,7 @@ import {
   detectAgents,
 } from '../src/api/capabilities.ts';
 import { groupUnifiedRows, mcpToUnifiedRows, normalizeWorkbenchRows } from '../src/api/grouping.ts';
+import { checkedAgo, marketplaceSummary, rowUpdates } from '../src/api/marketplaceUpdates.ts';
 import type {
   IndependentSkillEntry,
   McpServerEntry,
@@ -216,4 +217,82 @@ test('column helpers: an agent’s own folder and every folder it reads', () => 
   assert.equal(agentHomeTarget(TARGETS, 'claude-code')?.def.id, 'claude');
   assert.equal(agentHomeTarget(TARGETS, 'codex'), null, 'Codex has no folder of its own');
   assert.deepEqual(agentFolders(TARGETS, 'cursor').sort(), ['~/claude/skills', '~/cursor/skills', '~/universal_agents/skills']);
+});
+
+const unslop = (o: Partial<PluginSkillEntry> = {}) =>
+  plugin({
+    runtime: 'claude-code',
+    plugin_id: 'unslop@heydamir',
+    plugin_name: 'unslop',
+    marketplace: 'heydamir',
+    skill_slug: 'unslop',
+    display_name: 'unslop',
+    plugin_version: '620163eedb35',
+    declared_version: null,
+    creator: 'heydamir',
+    ...o,
+  });
+
+test('grouping by marketplace: real marketplaces first, then plugins without one, built-in, independent, MCP', () => {
+  const rows = [
+    ...normalizeWorkbenchRows(
+      snapshot(
+        [local({ slug: 'mine', display_name: 'mine' })],
+        [unslop(), plugin({ plugin_id: 'antigravity-builtin', plugin_name: 'antigravity-builtin', skill_slug: 'agy', display_name: 'agy' }),
+         plugin({ plugin_id: 'loose', plugin_name: 'loose', skill_slug: 'loose', display_name: 'loose', runtime: 'codex' })],
+      ),
+    ),
+    ...mcpToUnifiedRows(servers([mcp({})])),
+  ];
+  const labels = groupUnifiedRows(rows, 'marketplace').map((b) => b.label);
+  assert.deepEqual(labels, ['heydamir', 'Plugins without a marketplace', 'Built-in', 'Independent Skills', 'MCP servers']);
+  assert.equal(rows.find((r) => r.slug === 'unslop')!.marketplace, 'heydamir');
+  assert.equal(rows.find((r) => r.slug === 'mine')!.marketplace, null, 'a local skill has no marketplace');
+});
+
+test('a row picks up its plugin update only from the matching agent and marketplace', () => {
+  const [row] = normalizeWorkbenchRows(snapshot([], [unslop()]));
+  const status = (harness: string, name: string, available: boolean | null) => ({
+    marketplaces: [{
+      harness_id: harness, name, source_url: 'https://github.com/heydamir/unslop.git', source_kind: 'git',
+      catalog_behind: false, note: null, update_available: !!available,
+      plugins: [{ plugin_id: 'unslop@heydamir', scope: 'user', installed_version: '620163eedb35',
+        latest_version: '8091f22aaaaa', update_available: available, note: null }],
+    }],
+    remote_checked_at: null, remote_checked_now: false, warnings: [],
+  });
+  const ups = rowUpdates(row, status('claude-code', 'heydamir', true));
+  assert.equal(ups.length, 1);
+  assert.equal(ups[0].plugin.update_available, true);
+  // Negative: the same marketplace name under another agent, or another name, never matches.
+  assert.equal(rowUpdates(row, status('codex', 'heydamir', true)).length, 0);
+  assert.equal(rowUpdates(row, status('claude-code', 'other', true)).length, 0);
+  assert.equal(rowUpdates(row, null).length, 0);
+});
+
+test('checkedAgo reads as a short age', () => {
+  const now = Date.parse('2026-12-08T12:00:00Z');
+  assert.equal(checkedAgo('2026-12-08T11:59:40Z', now), 'just now');
+  assert.equal(checkedAgo('2026-12-08T09:00:00Z', now), '3h ago');
+  assert.equal(checkedAgo(null, now), null);
+});
+
+test('a marketplace reads "Up to date" only when the catalog and every plugin were confirmed', () => {
+  const m = (o: object) => ({
+    harness_id: 'claude-code', name: 'mp', source_url: '', source_kind: 'git', catalog_behind: false,
+    note: null, update_available: false,
+    plugins: [{ plugin_id: 'a@mp', scope: 'user', installed_version: '1', latest_version: '1', update_available: false, note: null }],
+    ...o,
+  });
+  assert.deepEqual(marketplaceSummary(m({})), { text: 'Up to date', tone: 'ok' });
+  // Negatives: an unchecked remote, an unknown plugin, or no evidence at all never read as up to date.
+  assert.equal(marketplaceSummary(m({ catalog_behind: null })).tone, 'unknown');
+  assert.equal(marketplaceSummary(m({ catalog_behind: null, note: 'Not compared with its remote yet. Use Check now.' })).text,
+    'Not compared with its remote yet. Use Check now.');
+  const unknownPlugin = m({ plugins: [{ plugin_id: 'b@mp', scope: 'user', installed_version: null, latest_version: null,
+    update_available: null, note: "The installed commit isn't in the catalog clone; update the catalog to compare." }] });
+  assert.equal(marketplaceSummary(unknownPlugin).tone, 'unknown');
+  assert.match(marketplaceSummary(unknownPlugin).text, /isn't in the catalog clone/);
+  assert.equal(marketplaceSummary(m({ catalog_behind: true })).text, 'Catalog has new commits');
+  assert.equal(marketplaceSummary(m({ source_kind: 'directory', catalog_behind: null, note: 'Local folder; it is always current.' })).tone, 'ok');
 });

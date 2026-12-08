@@ -36,6 +36,9 @@ use skilldeck_sync::{
     run_stage2_llm_review, scan_independent_skills, scan_mcp_servers, scan_plugin_skills,
     sync_marketplaces_from_disk, update_tools,
 };
+use skilldeck_sync::{
+    MarketplaceUpdatesResult, UpdateCheck, check_marketplace_updates, ls_remote_head,
+};
 
 use crate::state::{ApiEnvelope, ApiError, AppState, ok_json, run_blocking, workbench_cache_key};
 
@@ -96,6 +99,7 @@ pub fn api_router() -> Router<AppState> {
         )
         .route("/api/v1/plugins", get(list_plugins))
         .route("/api/v1/mcp-servers", get(list_mcp_servers))
+        .route("/api/v1/marketplaces/updates", get(get_marketplace_updates))
         .route("/api/v1/activity", get(list_activity))
 }
 
@@ -1474,6 +1478,46 @@ async fn list_plugins(
 
 async fn list_mcp_servers() -> Result<Json<ApiEnvelope<McpDiscoveryResult>>, ApiError> {
     let res = run_blocking(|| Ok(scan_mcp_servers())).await?;
+    Ok(ok_json(res))
+}
+
+#[derive(Deserialize)]
+struct MarketplaceUpdatesQuery {
+    #[serde(default)]
+    force: bool,
+}
+
+/// Read-only update check: offline catalog comparison every call, remote HEADs at most once a day.
+async fn get_marketplace_updates(
+    State(state): State<AppState>,
+    Query(q): Query<MarketplaceUpdatesQuery>,
+) -> Result<Json<ApiEnvelope<MarketplaceUpdatesResult>>, ApiError> {
+    let cache_path = state.home.join("marketplace-updates.json");
+    let res = run_blocking(move || {
+        let claude_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| skilldeck_core::user_home_dir().map(|h| h.join(".claude")));
+        Ok(match claude_dir {
+            Some(dir) => check_marketplace_updates(
+                &UpdateCheck {
+                    claude_dir: &dir,
+                    cache_path: &cache_path,
+                    now: time::OffsetDateTime::now_utc(),
+                    force_remote: q.force,
+                },
+                &ls_remote_head,
+            ),
+            None => MarketplaceUpdatesResult {
+                marketplaces: vec![],
+                remote_checked_at: None,
+                remote_checked_now: false,
+                warnings: vec!["Couldn't find your home folder.".into()],
+            },
+        })
+    })
+    .await?;
     Ok(ok_json(res))
 }
 

@@ -1,5 +1,6 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowUpCircle,
   Eye,
   FolderPlus,
   GitBranch,
@@ -13,6 +14,7 @@ import {
   type SkillSourceCopy,
   type UnifiedSkillRow,
 } from '../api/grouping';
+import type { RowUpdate } from '../api/marketplaceUpdates';
 
 export interface ActionMenuAnchor {
   row: UnifiedSkillRow;
@@ -46,6 +48,10 @@ export const SkillActionMenu: React.FC<{
   onInspectQuarantine: (row: UnifiedSkillRow, sourcePath?: string) => void;
   onAssignGroup: (row: UnifiedSkillRow, groupName: string, colorHex: string) => void;
   onClearGroup: (row: UnifiedSkillRow) => void;
+  /** Installed plugin copies behind this row that a marketplace check knows about. */
+  updates?: RowUpdate[];
+  updatingKey?: string | null;
+  onUpdatePlugin?: (u: RowUpdate) => void;
 }> = ({
   anchor,
   existingGroups,
@@ -55,6 +61,9 @@ export const SkillActionMenu: React.FC<{
   onInspectQuarantine,
   onAssignGroup,
   onClearGroup,
+  updates = [],
+  updatingKey = null,
+  onUpdatePlugin,
 }) => {
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const focusGroupRef = useRef<HTMLDivElement | null>(null);
@@ -387,6 +396,52 @@ export const SkillActionMenu: React.FC<{
             );
           })
         )}
+          </>
+        )}
+
+        {updates.length > 0 && (
+          <>
+            <hr className="my-1 border-0 border-t border-[var(--border-hairline)]" />
+            {updates.map((u) => {
+              const short = (v: string | null) => (v && /^[0-9a-f]{12,}$/i.test(v) ? v.slice(0, 7) : v);
+              const from = short(u.plugin.installed_version) ?? 'installed';
+              const to = short(u.plugin.latest_version);
+              return u.plugin.update_available ? (
+                <button
+                  key={u.plugin.plugin_id}
+                  type="button"
+                  disabled={updatingKey !== null}
+                  onClick={() => {
+                    closeMenu();
+                    onUpdatePlugin?.(u);
+                  }}
+                  title={`Runs: claude plugin marketplace update ${u.marketplace.name}, then claude plugin update ${u.plugin.plugin_id} --scope ${u.plugin.scope}`}
+                  className="skill-menu-item"
+                >
+                  <ArrowUpCircle size={14} strokeWidth={1.5} className="text-[var(--status-synced)]" aria-hidden="true" />
+                  <span className="truncate">
+                    {updatingKey === u.plugin.plugin_id ? 'Updating…' : `Update from ${u.marketplace.name}`}
+                    <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                      {' '}
+                      {from}
+                      {to ? ` → ${to}` : ''}
+                    </span>
+                  </span>
+                </button>
+              ) : (
+                <div
+                  key={u.plugin.plugin_id}
+                  className="px-2.5 py-1.5 text-[12px] text-[var(--text-muted)]"
+                  title={u.plugin.note ?? undefined}
+                >
+                  {u.plugin.update_available === false
+                    ? u.marketplace.catalog_behind
+                      ? `Matches your copy of ${u.marketplace.name} (${from}); the catalog itself has new commits`
+                      : `Up to date with ${u.marketplace.name} (${from})`
+                    : `From ${u.marketplace.name}. ${u.plugin.note ?? "Can't tell if there's an update."}`}
+                </div>
+              );
+            })}
           </>
         )}
 

@@ -13,6 +13,7 @@ import type {
 export type GroupByMode =
   | 'custom'
   | 'plugin'
+  | 'marketplace'
   | 'creator'
   | 'origin'
   | 'runtime'
@@ -170,6 +171,8 @@ export interface UnifiedSkillRow {
   hasVersionDrift: boolean;
   hasHashDivergence: boolean;
   pluginGroupName: string | null;
+  /** The marketplace (catalog) the plugin copy was installed from, if any. */
+  marketplace: string | null;
   pluginBundles: PluginBundleEntry[];
   customGroup: string | null;
   customColorHex: string | null;
@@ -422,6 +425,7 @@ function mergeCandidates(
     hasVersionDrift,
     hasHashDivergence,
     pluginGroupName,
+    marketplace: pluginEntries.find((e) => e.marketplace)?.marketplace ?? null,
     pluginBundles,
     customGroup: grp?.group_name ?? null,
     customColorHex: grp
@@ -633,6 +637,7 @@ export function mcpToUnifiedRows(
         hasVersionDrift: versions.length > 1,
         hasHashDivergence: launches.size > 1,
         pluginGroupName: null,
+        marketplace: null,
         pluginBundles: [],
         customGroup: grp?.group_name ?? null,
         customColorHex: grp ? resolveHexColor(grp.color_key, grp.group_name) : null,
@@ -682,9 +687,21 @@ function colorForBucket(
   }
   if (mode === 'plugin' && label === 'Independent Skills') return '#f59e0b';
   if (mode === 'plugin' && label === 'MCP servers') return ORIGIN_HEX['MCP server'];
+  if (mode === 'marketplace' && NON_MARKETPLACE_ORDER.includes(label)) return null;
   if (mode === 'origin') return ORIGIN_HEX[label] ?? hashPaletteHex(label);
   if (mode === 'risk') return RISK_HEX[label] ?? hashPaletteHex(label);
   return CONTRAST_CANDIDATES[fallbackIndex % CONTRAST_CANDIDATES.length];
+}
+
+/** Buckets that are not a marketplace, listed after every real marketplace in this order. */
+export const NON_MARKETPLACE_ORDER = ['Plugins without a marketplace', 'Built-in', 'Independent Skills', 'MCP servers'];
+
+export function marketplaceGroupKey(r: UnifiedSkillRow): string {
+  if (r.marketplace) return r.marketplace;
+  if (r.kind === 'mcp') return 'MCP servers';
+  if (r.origins.includes('plugin')) return 'Plugins without a marketplace';
+  if (r.origins.includes('builtin')) return 'Built-in';
+  return 'Independent Skills';
 }
 
 export function groupUnifiedRows(rows: UnifiedSkillRow[], mode: GroupByMode): SkillGroupBucket[] {
@@ -708,6 +725,9 @@ export function groupUnifiedRows(rows: UnifiedSkillRow[], mode: GroupByMode): Sk
         break;
       case 'plugin':
         key = r.pluginGroupName || (r.kind === 'mcp' ? 'MCP servers' : 'Independent Skills');
+        break;
+      case 'marketplace':
+        key = marketplaceGroupKey(r);
         break;
       case 'creator':
         key = r.creator || 'Unknown';
@@ -739,6 +759,11 @@ export function groupUnifiedRows(rows: UnifiedSkillRow[], mode: GroupByMode): Sk
       if (bKey === 'Independent Skills') return -1;
       if (aKey === 'antigravity-builtin') return 1;
       if (bKey === 'antigravity-builtin') return -1;
+      return aKey.localeCompare(bKey, undefined, { sensitivity: 'base' });
+    }
+    if (mode === 'marketplace') {
+      const rank = (k: string) => NON_MARKETPLACE_ORDER.indexOf(k);
+      if (rank(aKey) !== rank(bKey)) return rank(aKey) - rank(bKey);
       return aKey.localeCompare(bKey, undefined, { sensitivity: 'base' });
     }
     if (mode === 'risk') {

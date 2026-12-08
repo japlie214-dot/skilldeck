@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from './api/client';
 import { loadCachedWorkbench, saveCachedWorkbench } from './api/cache';
 import type { UnifiedSkillRow } from './api/grouping';
-import type { McpDiscoveryResult, WorkbenchSnapshot } from './api/types';
+import type { MarketplaceUpdatesResult, McpDiscoveryResult, WorkbenchSnapshot } from './api/types';
 import { AppShell, type PageId } from './components/AppShell';
 import { InspectorView, type InspectTarget } from './views/InspectorView';
 import { MarketplacesPanel } from './views/MarketplacesPanel';
@@ -122,6 +122,28 @@ export const App: React.FC = () => {
     void loadMcp();
   }, [loadMcp]);
 
+  // Marketplace update check: the server compares with local catalogs every time and asks the
+  // remotes at most once a day unless forced.
+  const [updates, setUpdates] = useState<MarketplaceUpdatesResult | null>(null);
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const loadUpdates = useCallback(
+    async (force = false) => {
+      setCheckingUpdates(true);
+      try {
+        setUpdates(await api.marketplaceUpdates(force));
+      } catch (err) {
+        notify(err instanceof Error ? err.message : "Couldn't check marketplaces for updates.");
+      } finally {
+        setCheckingUpdates(false);
+      }
+    },
+    [notify],
+  );
+
+  useEffect(() => {
+    void loadUpdates(false);
+  }, [loadUpdates]);
+
   const changePage = useCallback((next: PageId) => {
     setPage(next);
     window.history.replaceState({}, '', next === 'vet' ? '#vet' : window.location.pathname);
@@ -203,6 +225,7 @@ export const App: React.FC = () => {
 
   const handleBackgroundRefresh = useCallback(async () => {
     void loadMcp();
+    void loadUpdates(false);
     try {
       const res = await api.refreshWorkbench(scope, selectedProjectId);
       setWorkbench((prev) => (prev ? { ...prev, refreshing: res.refreshing } : prev));
@@ -210,7 +233,7 @@ export const App: React.FC = () => {
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Background refresh failed to start');
     }
-  }, [scope, selectedProjectId, scheduleCachePoll, notify, loadMcp]);
+  }, [scope, selectedProjectId, scheduleCachePoll, notify, loadMcp, loadUpdates]);
 
   const handleAddProject = useCallback(
     async (path: string) => {
@@ -280,6 +303,9 @@ export const App: React.FC = () => {
         <MatrixView
           workbench={workbench}
           mcp={mcp}
+          updates={updates}
+          checkingUpdates={checkingUpdates}
+          onCheckUpdates={loadUpdates}
           onRefresh={() => loadWorkbench(true)}
           onInspectSkill={openSkillInspector}
           onGoQuarantine={() => {

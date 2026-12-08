@@ -7,6 +7,7 @@ import type {
   LlmSettingsResponse,
   MarketplaceOpResponse,
   MarketplacesOverview,
+  MarketplaceUpdatesResult,
   PathInspectResponse,
   McpDiscoveryResult,
   PluginDiscoveryResult,
@@ -166,6 +167,8 @@ export const api = {
       `/api/v1/quarantine/${encodeURIComponent(id)}/compatible`,
     ),
   getMarketplaces: () => request<MarketplacesOverview>('GET', '/api/v1/marketplaces'),
+  marketplaceUpdates: (force = false) =>
+    request<MarketplaceUpdatesResult>('GET', `/api/v1/marketplaces/updates${force ? '?force=true' : ''}`),
   installMarketplace: (payload: {
     harness_ids: string[];
     plugin_or_source: string;

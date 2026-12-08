@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api/client';
 import {
+  RUNTIME_DISPLAY,
   groupUnifiedRows,
   mcpToUnifiedRows,
   normalizeWorkbenchRows,
@@ -25,17 +26,33 @@ import {
   detectAgents,
   type AgentCell,
 } from '../api/capabilities';
-import type { McpDiscoveryResult, WorkbenchSnapshot } from '../api/types';
+import {
+  checkedAgo,
+  marketplaceStatus,
+  marketplaceSummary,
+  rowUpdates,
+  type RowUpdate,
+} from '../api/marketplaceUpdates';
+import type {
+  CliExecutionResult,
+  McpDiscoveryResult,
+  MarketplaceUpdatesResult,
+  WorkbenchSnapshot,
+} from '../api/types';
 import { BudgetBar } from '../components/BudgetBar';
+import { CliOutputDrawer } from '../components/CliOutputDrawer';
 import { ColumnHeaderHelp, HoverTip } from '../components/ColumnHeaderHelp';
 import { SkillActionMenu, type ActionMenuAnchor } from '../components/SkillActionMenu';
 import { StatusPill, riskTone } from '../components/StatusPill';
 
-type OriginFilter = 'all' | 'local' | 'plugins' | 'mcp' | 'diffs' | 'risks';
+type OriginFilter = 'all' | 'local' | 'plugins' | 'mcp' | 'updates' | 'diffs' | 'risks';
 
 export const MatrixView: React.FC<{
   workbench: WorkbenchSnapshot | null;
   mcp: McpDiscoveryResult | null;
+  updates: MarketplaceUpdatesResult | null;
+  checkingUpdates: boolean;
+  onCheckUpdates: (force: boolean) => Promise<void>;
   onRefresh: () => Promise<void>;
   onInspectSkill: (
     row: UnifiedSkillRow,
@@ -47,7 +64,17 @@ export const MatrixView: React.FC<{
   ) => void;
   onGoQuarantine: () => void;
   onNotify: (msg: string) => void;
-}> = ({ workbench, mcp, onRefresh, onInspectSkill, onGoQuarantine, onNotify }) => {
+}> = ({
+  workbench,
+  mcp,
+  updates,
+  checkingUpdates,
+  onCheckUpdates,
+  onRefresh,
+  onInspectSkill,
+  onGoQuarantine,
+  onNotify,
+}) => {
   const refreshing = workbench?.refreshing ?? false;
   const targets = workbench?.targets ?? [];
   const triggerOverlaps = workbench?.trigger_overlaps ?? [];
@@ -61,6 +88,40 @@ export const MatrixView: React.FC<{
   const [selectedItemKey, setSelectedItemKey] = useState<string | null>(null);
   const [menuAnchor, setMenuAnchor] = useState<ActionMenuAnchor | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [updatingKey, setUpdatingKey] = useState<string | null>(null);
+  const [cliResults, setCliResults] = useState<CliExecutionResult[] | null>(null);
+
+  // Updates run through Claude Code's own CLI; Skilldeck only starts them and shows the output.
+  const runUpdate = async (marketplace: string, pluginId: string | null, scope = 'user') => {
+    const what = pluginId ?? `the ${marketplace} catalog`;
+    setUpdatingKey(pluginId ?? `mp:${marketplace}`);
+    try {
+      const res = await api.updateMarketplace({ harness_id: 'claude-code', marketplace, plugin: pluginId, scope });
+      setCliResults(res.results);
+      onNotify(
+        res.results.every((r) => r.success)
+          ? `Updated ${what}.`
+          : `Updating ${what} failed. The command output is above the table.`,
+      );
+      await onRefresh();
+      await onCheckUpdates(false);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : `Couldn't update ${what}.`);
+    } finally {
+      setUpdatingKey(null);
+    }
+  };
+
+  const updateWholeMarketplace = async (name: string) => {
+    const m = marketplaceStatus(updates, name);
+    if (!m) return;
+    const pending = m.plugins.filter((p) => p.update_available);
+    if (pending.length === 0) {
+      await runUpdate(name, null);
+      return;
+    }
+    for (const p of pending) await runUpdate(name, p.plugin_id, p.scope);
+  };
 
   const searchRef = useRef<HTMLInputElement | null>(null);
 
@@ -73,17 +134,19 @@ export const MatrixView: React.FC<{
     let local = 0;
     let plugins = 0;
     let mcpServers = 0;
+    let withUpdates = 0;
     let diffs = 0;
     let risks = 0;
     for (const r of allRows) {
       if (r.origins.includes('local')) local += 1;
       if (r.origins.some((o) => o === 'plugin' || o === 'builtin')) plugins += 1;
       if (r.kind === 'mcp') mcpServers += 1;
+      if (rowUpdates(r, updates).some((u) => u.plugin.update_available)) withUpdates += 1;
       if (r.hasVersionDrift || r.hasHashDivergence) diffs += 1;
       if (r.riskGrade !== 'clean' && r.riskGrade !== 'low') risks += 1;
     }
-    return { all: allRows.length, local, plugins, mcp: mcpServers, diffs, risks };
-  }, [allRows]);
+    return { all: allRows.length, local, plugins, mcp: mcpServers, updates: withUpdates, diffs, risks };
+  }, [allRows, updates]);
 
   const existingGroups = useMemo(() => {
     const map = new Map<string, string>();
@@ -118,6 +181,7 @@ export const MatrixView: React.FC<{
           row.creator.toLowerCase().includes(q) ||
           row.runtimeLabel.toLowerCase().includes(q) ||
           (row.pluginGroupName?.toLowerCase().includes(q) ?? false) ||
+          (row.marketplace?.toLowerCase().includes(q) ?? false) ||
           (row.customGroup?.toLowerCase().includes(q) ?? false);
         if (!match) return false;
       }
@@ -126,11 +190,12 @@ export const MatrixView: React.FC<{
         return row.origins.some((o) => o === 'plugin' || o === 'builtin');
       }
       if (filter === 'mcp') return row.kind === 'mcp';
+      if (filter === 'updates') return rowUpdates(row, updates).some((u) => u.plugin.update_available);
       if (filter === 'diffs') return row.hasVersionDrift || row.hasHashDivergence;
       if (filter === 'risks') return row.riskGrade !== 'clean' && row.riskGrade !== 'low';
       return true;
     });
-  }, [allRows, query, filter]);
+  }, [allRows, query, filter, updates]);
 
   const groups = useMemo(() => groupUnifiedRows(filteredRows, groupBy), [filteredRows, groupBy]);
 
@@ -253,6 +318,7 @@ export const MatrixView: React.FC<{
     { id: 'local', label: 'Independent', count: counts.local, tone: 'var(--status-warn)' },
     { id: 'plugins', label: 'Plugins & Built-in', count: counts.plugins, tone: 'var(--text-secondary)' },
     { id: 'mcp', label: 'MCP servers', count: counts.mcp, tone: 'var(--text-secondary)' },
+    { id: 'updates', label: 'Updates', count: counts.updates, tone: 'var(--status-synced)', alert: true },
     { id: 'diffs', label: 'Drifts / Diffs', count: counts.diffs, tone: 'var(--status-modified)', alert: true },
     { id: 'risks', label: 'Risks', count: counts.risks, tone: 'var(--status-danger)', alert: true },
   ];
@@ -260,6 +326,7 @@ export const MatrixView: React.FC<{
   const groupModes: Array<{ id: GroupByMode; label: string }> = [
     { id: 'custom', label: 'My groups' },
     { id: 'plugin', label: 'Plugin' },
+    { id: 'marketplace', label: 'Marketplace' },
     { id: 'creator', label: 'Creator' },
     { id: 'origin', label: 'Origin' },
     { id: 'runtime', label: 'Runtime' },
@@ -338,6 +405,27 @@ export const MatrixView: React.FC<{
               />
             </span>
           </button>
+
+          <span
+            className="inline-flex items-center gap-1.5 text-[12px] text-[var(--text-muted)]"
+            title="Skilldeck asks each marketplace's remote for new commits at most once a day. Comparing installed plugins with the local catalog happens on every refresh."
+          >
+            <span>
+              {checkingUpdates
+                ? 'Checking marketplaces…'
+                : updates?.remote_checked_at
+                  ? `Marketplaces checked ${checkedAgo(updates.remote_checked_at)}`
+                  : 'Marketplaces not checked yet'}
+            </span>
+            <button
+              type="button"
+              disabled={checkingUpdates}
+              onClick={() => void onCheckUpdates(true)}
+              className="underline underline-offset-2 hover:text-[var(--text-primary)] disabled:opacity-50"
+            >
+              Check now
+            </button>
+          </span>
 
           <span className="w-px h-5 bg-[var(--border-hairline)] mx-1" aria-hidden="true" />
 
@@ -430,6 +518,8 @@ export const MatrixView: React.FC<{
         </div>
       </div>
 
+      <CliOutputDrawer title="Update output" results={cliResults} onDismiss={() => setCliResults(null)} />
+
       {/* Trigger Overlap Notice */}
       {triggerOverlaps.length > 0 && (
         <div className="flex items-start gap-2.5 px-3 py-2 rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[12px] text-[var(--text-secondary)]">
@@ -458,8 +548,8 @@ export const MatrixView: React.FC<{
             <tr>
               <th scope="col" className="sticky top-0 z-10 bg-[var(--bg-subtle)] shadow-[inset_0_-1px_0_var(--border-hairline)] py-2.5 px-3 text-[12px] font-medium text-[var(--text-secondary)] min-w-[280px]">
                 <ColumnHeaderHelp
-                  label="Skill or MCP server"
-                  description="Click a row for its actions: read the files, compare copies, inspect a copy in Quarantine, or put it in one of your groups."
+                  label="Capabilities"
+                  description="Skills and MCP servers. Click a row for its actions: read the files, compare copies, update from its marketplace, inspect a copy in Quarantine, or put it in one of your groups."
                 />
               </th>
               <th scope="col" className="sticky top-0 z-10 bg-[var(--bg-subtle)] shadow-[inset_0_-1px_0_var(--border-hairline)] py-2.5 px-3 text-[12px] font-medium text-[var(--text-secondary)] border-l border-[var(--border-hairline)] w-[112px] whitespace-nowrap">
@@ -550,7 +640,7 @@ export const MatrixView: React.FC<{
                           colSpan={staticColCount + agents.length}
                           className="py-1.5 px-3"
                         >
-                          <div className="flex items-center justify-between gap-3">
+                          <div className="sticky left-3 w-fit max-w-[calc(100vw-5rem)] flex items-center gap-4">
                             <button
                               type="button"
                               onClick={() =>
@@ -625,6 +715,24 @@ export const MatrixView: React.FC<{
                               >
                                 Inspect plugin manifest
                               </button>
+                            ) : groupBy === 'marketplace' ? (
+                              <MarketplaceGroupStatus
+                                status={marketplaceStatus(updates, bucket.label)}
+                                isMarketplace={bucket.rows.some((r) => r.marketplace === bucket.label)}
+                                checking={checkingUpdates && !updates}
+                                managedBy={[
+                                  ...new Set(
+                                    bucket.rows.flatMap((r) =>
+                                      r.pluginEntries
+                                        .filter((e) => e.marketplace === bucket.label)
+                                        .map((e) => RUNTIME_DISPLAY[e.runtime] ?? e.runtime),
+                                    ),
+                                  ),
+                                ].join(' and ')}
+                                busy={updatingKey !== null}
+                                updating={updatingKey === `mp:${bucket.label}` || (updatingKey?.endsWith(`@${bucket.label}`) ?? false)}
+                                onUpdate={() => void updateWholeMarketplace(bucket.label)}
+                              />
                             ) : (
                               <span className="font-mono text-[11px] text-[var(--text-muted)] hidden sm:inline">
                                 Click a row for actions
@@ -717,6 +825,19 @@ export const MatrixView: React.FC<{
                                     {row.copyCount} copies
                                   </span>
                                 )}
+                                {(() => {
+                                  const ups = rowUpdates(row, updates).filter((u) => u.plugin.update_available);
+                                  if (ups.length === 0) return null;
+                                  const u = ups[0];
+                                  return (
+                                    <span
+                                      title={`${u.plugin.plugin_id}: installed ${u.plugin.installed_version ?? 'unknown'}, ${u.marketplace.name} has ${u.plugin.latest_version ?? 'a newer commit'}. Click the row to update.`}
+                                      className="font-mono text-[10px] px-1.5 py-0.5 rounded-[4px] border border-[var(--status-synced)] text-[var(--status-synced)] shrink-0"
+                                    >
+                                      Update available
+                                    </span>
+                                  );
+                                })()}
                                 {row.customGroup && groupBy !== 'custom' && (
                                   <span
                                     style={{
@@ -812,8 +933,13 @@ export const MatrixView: React.FC<{
                             </td>
 
                             {showCreatorCol && (
-                              <td className="px-3 py-2 border-l border-[var(--border-hairline)] text-[12px] text-[var(--text-secondary)] truncate max-w-[160px]">
-                                {row.creator}
+                              <td className="px-3 py-2 border-l border-[var(--border-hairline)] text-[12px] text-[var(--text-secondary)] max-w-[180px]">
+                                <div className="truncate">{row.creator}</div>
+                                {row.marketplace && groupBy !== 'marketplace' && (
+                                  <div className="truncate text-[11px] text-[var(--text-muted)]" title={`Installed from the ${row.marketplace} marketplace`}>
+                                    via {row.marketplace}
+                                  </div>
+                                )}
                               </td>
                             )}
 
@@ -863,7 +989,58 @@ export const MatrixView: React.FC<{
         onInspectQuarantine={handleInspectQuarantine}
         onAssignGroup={handleAssignGroup}
         onClearGroup={handleClearGroup}
+        updates={menuAnchor ? rowUpdates(menuAnchor.row, updates) : []}
+        updatingKey={updatingKey}
+        onUpdatePlugin={(u: RowUpdate) => void runUpdate(u.marketplace.name, u.plugin.plugin_id, u.plugin.scope)}
       />
     </section>
+  );
+};
+
+/** Right side of a Marketplace group header: where it comes from, whether it's current, and Update. */
+const MarketplaceGroupStatus: React.FC<{
+  status: ReturnType<typeof marketplaceStatus>;
+  isMarketplace: boolean;
+  checking: boolean;
+  managedBy: string;
+  busy: boolean;
+  updating: boolean;
+  onUpdate: () => void;
+}> = ({ status, isMarketplace, checking, managedBy, busy, updating, onUpdate }) => {
+  if (!isMarketplace) return null;
+  if (!status) {
+    return (
+      <span className="font-mono text-[11px] text-[var(--text-muted)]">
+        {checking ? 'Checking for updates…' : `${managedBy} handles updates for this marketplace`}
+      </span>
+    );
+  }
+  const pending = status.plugins.filter((p) => p.update_available).length;
+  const { text } = marketplaceSummary(status);
+  return (
+    <span className="flex items-center gap-2 min-w-0 font-mono text-[11px] text-[var(--text-muted)]">
+      {status.source_url && (
+        <span className="truncate max-w-[280px] hidden md:inline" title={status.source_url}>
+          {status.source_url}
+        </span>
+      )}
+      <span className={status.update_available ? 'text-[var(--status-synced)]' : ''} title={status.note ?? undefined}>
+        {text}
+      </span>
+      {status.update_available && (
+        <button
+          type="button"
+          disabled={busy}
+          onClick={(e) => {
+            e.stopPropagation();
+            onUpdate();
+          }}
+          title={pending ? 'Runs claude plugin update for each plugin with an update' : 'Runs claude plugin marketplace update'}
+          className="h-6 px-2 rounded-[4px] border border-[var(--status-synced)] text-[var(--status-synced)] bg-[var(--bg-surface)] hover:bg-[var(--bg-subtle)] disabled:opacity-50"
+        >
+          {updating ? 'Updating…' : 'Update'}
+        </button>
+      )}
+    </span>
   );
 };

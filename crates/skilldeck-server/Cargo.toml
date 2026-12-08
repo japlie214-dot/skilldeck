@@ -10,6 +10,7 @@ default = []
 dev = ["axum-frontend/dev"]
 
 [dependencies]
+time.workspace = true
 skilldeck-core = { path = "../skilldeck-core" }
 skilldeck-lint = { path = "../skilldeck-lint" }
 skilldeck-sync = { path = "../skilldeck-sync" }
